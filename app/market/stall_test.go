@@ -66,6 +66,77 @@ func TestStreamReplyWaitSkipsTheEnginesHold(t *testing.T) {
 	}
 }
 
+// Twelve Data reads a client's events in order. Busy, as in a mass delete, it
+// can take seconds to answer a subscribe, and the heartbeat probe behind it
+// waits too, while prices keep coming. A reconnect then (seen 2026-12-13,
+// 9 ms after the last price) asks for every symbol again on a full key.
+// Prices after the probe show the connection is alive: the stream waits on.
+func TestStreamWaitsForASlowReplyWhilePricesCome(t *testing.T) {
+	answered := make(chan struct{}) // closed as B's reply goes out
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string {
+			if conn == 0 && symbols == "B" {
+				time.Sleep(700 * time.Millisecond)
+				close(answered)
+			}
+			return []string{subscribeOK(symbols)}
+		},
+		beat: func(conn int) []string {
+			<-answered // behind the subscribe
+			return answerHeartbeats(conn)
+		},
+		prices: keepSending("A"),
+	}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	var logs logBuffer
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.replyTimeout, s.unansweredWait = 10*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B")
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	if l := fake.life(); len(l) != 1 || !l[0].closed.IsZero() {
+		t.Fatalf("connections %+v, want the first one still open: its prices kept coming, so it was alive\nlog = %s", l, logs.String())
+	}
+}
+
+// Prices buy a late reply time, up to maxReplyWait: a subscribe that never
+// gets a reply on a connection whose prices still come is given up then,
+// even while the heartbeat check has not ended the connection yet.
+func TestStreamGivesUpOnASubscribeAfterMaxReplyWaitWhilePricesCome(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string {
+			if conn == 0 && symbols == "B" {
+				return nil
+			}
+			return []string{subscribeOK(symbols)}
+		},
+		prices: keepSending("A"),
+	}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	var logs logBuffer
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.replyTimeout, s.maxReplyWait, s.unansweredWait =
+		10*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B")
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	fake.mu.Lock()
+	asked := fake.events[0][1].at
+	fake.mu.Unlock()
+	if waited := fake.life()[1].opened.Sub(asked); waited < 550*time.Millisecond {
+		t.Fatalf("reconnected %v after the subscribe, want maxReplyWait (600ms) first: prices still came", waited)
+	}
+	if l := logs.String(); !strings.Contains(l, "no reply to subscribe B within 600ms") {
+		t.Fatalf("log = %s\nwant a warning that the subscribe for B got no reply within 600ms", l)
+	}
+}
+
 // Heartbeat replies sit unread too while the reader waits on the engine: the
 // heartbeat check does not count that time either.
 func TestStreamHeartbeatCheckSkipsTheEnginesHold(t *testing.T) {
@@ -122,12 +193,20 @@ func TestStreamTakesAnUnsubscribeReplyAsLife(t *testing.T) {
 // connection that stops answering while its prices still come differs from
 // one that went silent.
 func TestStreamDisconnectLogSaysWhenTheLastMessageCame(t *testing.T) {
+	var stalled atomic.Bool // connection 0 answers nothing from subscribe B on
 	fake := &subscribeServer{
 		reply: func(conn int, symbols string) []string {
 			if conn == 0 && symbols != "A" {
-				return nil // stalled
+				stalled.Store(true)
+				return nil
 			}
 			return []string{subscribeOK(symbols)}
+		},
+		beat: func(conn int) []string {
+			if conn == 0 && stalled.Load() {
+				return nil
+			}
+			return answerHeartbeats(conn)
 		},
 		prices: keepSending("A"),
 	}
@@ -136,6 +215,7 @@ func TestStreamDisconnectLogSaysWhenTheLastMessageCame(t *testing.T) {
 	var logs logBuffer
 	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
 	s.replyTimeout, s.unansweredWait = 200*time.Millisecond, 50*time.Millisecond
+	s.heartbeat, s.heartbeatTimeout = 20*time.Millisecond, 300*time.Millisecond
 	s.Subscribe("A")
 	startStream(t, srv, s)
 	waitFor(t, "A taken", func() bool { return st.is("A", true) })

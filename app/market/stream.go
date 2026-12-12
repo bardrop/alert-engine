@@ -32,11 +32,12 @@ type Stream struct {
 	eventGap    time.Duration // the least time between subscribes and unsubscribes: Twelve Data takes at most 100 client events a minute
 
 	// Twelve Data can stop answering one connection while it still sends the
-	// prices of the symbols it had, so new symbols get nothing. A connection
-	// that answers neither a subscribe nor a heartbeat in time is replaced.
-	replyTimeout     time.Duration // no reply to a subscribe for this long: probe with a heartbeat; no reply to that either: reconnect
-	maxReplyWait     time.Duration // no reply to a subscribe for this long, though heartbeats are answered: reconnect
-	heartbeatTimeout time.Duration // no reply to any heartbeat for this long: reconnect
+	// prices of the symbols it had, so new symbols get nothing. It can also
+	// answer late while busy, as in a mass delete. A connection that answers
+	// neither a subscribe nor a heartbeat in time is replaced.
+	replyTimeout     time.Duration // no reply to a subscribe for this long: probe with a heartbeat; no reply to that and no message at all since: reconnect
+	maxReplyWait     time.Duration // no reply to a subscribe for this long: reconnect
+	heartbeatTimeout time.Duration // no reply to any heartbeat for this long: reconnect, even while prices come
 	unansweredWait   time.Duration // the first wait before reconnecting after that; it doubles while it goes on
 
 	chunk      int           // the most symbols one subscribe or unsubscribe names
@@ -277,9 +278,13 @@ func (h *handOver) spent() time.Duration {
 // Symbols that come up meanwhile go together in the next event.
 //
 // Twelve Data sometimes answers a subscribe late. Past replyTimeout the
-// session sends a heartbeat as a probe: a connection that answers it is
-// alive, and the reply is waited for up to maxReplyWait. A connection that
-// does not answer it has stalled, and the session ends.
+// session sends a heartbeat as a probe, and waits for the reply up to
+// maxReplyWait while the connection shows it is alive: it answers the probe,
+// or its prices still come (Twelve Data reads a client's events in order, so
+// while it is busy the probe waits behind the subscribe). A connection that
+// sends nothing at all within replyTimeout of the probe has stalled, and the
+// session ends. So does one that answers no heartbeat for heartbeatTimeout,
+// even while its prices come.
 //
 // A hard kill leaves a dead connection that Twelve Data keeps for half an
 // hour or more, holding stream slots. Twelve Data keeps at most 3 connections
@@ -507,13 +512,19 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 				replyTimer.Reset(left)
 				continue
 			}
+			unanswered := !probed.IsZero() && lastBeat.Before(probed) // the probe got no reply
 			switch {
-			case leftProbe <= 0 && !probed.IsZero() && lastBeat.Before(probed):
-				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, and none to a heartbeat sent then",
-					errUnanswered, describe(inFlight), s.replyTimeout)
 			case leftMax <= 0:
-				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, though heartbeats are answered",
+				return out, fmt.Errorf("%w: no reply to subscribe %s within %s",
 					errUnanswered, describe(inFlight), s.maxReplyWait)
+			case unanswered && last.Load() < probed.UnixNano():
+				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, and nothing at all since a heartbeat sent then",
+					errUnanswered, describe(inFlight), s.replyTimeout)
+			case unanswered:
+				// Prices still come: Twelve Data is busy, not gone. The
+				// heartbeat check ends a connection that never answers.
+				replyTimer.Reset(leftMax)
+				continue
 			}
 			probed, probedSpent = time.Now(), hand.spent()
 			if err := s.send(ctx, conn, heartbeatMessage); err != nil {

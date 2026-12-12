@@ -174,6 +174,7 @@ A request the engine can't serve as asked is a `400` that says what to fix. A ru
 
 ## Choices worth knowing
 
+- **Rule kind.** A rule with a `1day` indicator or a `field` is a daily rule, and its `price` is the close of the last daily candle. Mixing those with intraday indicators is a `400` that says to split the rule.
 - **Daily data errors.** An indicator the API refuses makes only the rules that read it false; the symbol's other rules still fire, and the rules show the refusal. A `429` or a server error is tried again on the next pass and never counts as missing data. `detected_at` is when the data arrived.
 - **Backtest errors.** A refused request (a bad symbol, indicator or params, or a symbol outside the plan) is a `400` with the API's reason. `EVAL:` symbols have no price history, so a backtest on one is a `400` too. Only an API outage is a `502`.
 - **Closed candles only.** A daily candle counts once its day is over in the exchange time zone.

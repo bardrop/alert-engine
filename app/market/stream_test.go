@@ -446,21 +446,29 @@ func TestStreamSendsOneSubscribeAtATime(t *testing.T) {
 }
 
 // Twelve Data can stop answering one connection: no reply to subscribes or
-// heartbeats, while the prices of symbols it had keep coming. A subscribe
-// without a reply within replyTimeout logs a warning that names its symbols
-// and reconnects. The new connection subscribes every symbol in one message,
-// and the new symbol gets prices.
+// heartbeats, while the prices of symbols it had keep coming. Those prices
+// keep it only until no heartbeat has been answered for heartbeatTimeout:
+// then the stream logs a warning and reconnects. The new connection
+// subscribes every symbol in one message, and the new symbol gets prices.
 func TestStreamReconnectsWhenASubscribeGetsNoReply(t *testing.T) {
+	var stalled atomic.Bool // connection 0 answers nothing from subscribe B on
 	fake := &subscribeServer{
 		reply: func(conn int, symbols string) []string {
 			if conn == 0 && symbols != "A" {
-				return nil // stalled
+				stalled.Store(true)
+				return nil
 			}
 			out := []string{subscribeOK(symbols)}
 			if strings.Contains(symbols, "B") {
 				out = append(out, priceEvent("B", 7))
 			}
 			return out
+		},
+		beat: func(conn int) []string {
+			if conn == 0 && stalled.Load() {
+				return nil
+			}
+			return answerHeartbeats(conn)
 		},
 		prices: keepSending("A"),
 	}
@@ -469,6 +477,7 @@ func TestStreamReconnectsWhenASubscribeGetsNoReply(t *testing.T) {
 	var ticks tickCounter
 	s := NewStream(wsURL(srv), "KEY", ticks.onTick, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	s.replyTimeout, s.unansweredWait = 200*time.Millisecond, 50*time.Millisecond
+	s.heartbeat, s.heartbeatTimeout = 20*time.Millisecond, 600*time.Millisecond
 	s.Subscribe("A")
 	startStream(t, srv, s)
 	waitFor(t, "a price for A", func() bool { return ticks.count("A") > 0 })
@@ -476,6 +485,37 @@ func TestStreamReconnectsWhenASubscribeGetsNoReply(t *testing.T) {
 	waitFor(t, "a price for B", func() bool { return ticks.count("B") > 0 })
 	if g := fake.got(); len(g) < 2 || len(g[1]) == 0 || g[1][0] != "A,B" {
 		t.Fatalf("subscribes per connection = %q, want the new connection to subscribe A,B in one message", g)
+	}
+	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "no heartbeat reply for 600ms") {
+		t.Fatalf("log = %s\nwant a warning that heartbeats got no reply", l)
+	}
+}
+
+// A connection that sends nothing at all, not even prices, after a subscribe
+// and the heartbeat probe sent for it has stalled: the stream does not wait
+// for the heartbeat check. It logs a warning that names the subscribe's
+// symbols and reconnects.
+func TestStreamReconnectsAtOnceWhenNothingComesAfterTheProbe(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string {
+			if conn == 0 && symbols != "A" {
+				return nil // stalled
+			}
+			return []string{subscribeOK(symbols)}
+		},
+	}
+	srv := httptest.NewServer(fake)
+	var logs logBuffer
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.replyTimeout, s.unansweredWait = 10*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B")
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	if n := len(fake.life()); n != 2 {
+		t.Fatalf("connections = %d, want 2: the silent one replaced once", n)
 	}
 	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "no reply to subscribe B within 200ms") {
 		t.Fatalf("log = %s\nwant a warning that the subscribe for B got no reply", l)
