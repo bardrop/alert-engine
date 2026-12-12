@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bardrop/alert-engine/app/market"
+	"github.com/bardrop/alert-engine/internal/db"
 )
 
 // minuteCandles is the API's 1min candles from first to last (times of the
@@ -79,10 +81,19 @@ func TestWarmUpHoleWaitsForTheRefill(t *testing.T) {
 	}
 }
 
-// A hole the API never fills is asked for again 4 times, each wait twice the
-// last. Then the indicator reads across it, and its rules say so.
-func TestHoleThatStaysIsAcceptedAfterFourRefills(t *testing.T) {
-	const wait = 20 * time.Millisecond
+// Refills go every 30 s for up to 7.5 min: a value comes at most 30 s after
+// the API caught up, and a hole it never fills is read across after that.
+func TestRefillsGoEvery30sForUpTo7AndAHalfMinutes(t *testing.T) {
+	h := newHarness(t)
+	if w := h.eng.refillWait; w != 30*time.Second || time.Duration(maxRefills)*w != 450*time.Second {
+		t.Fatalf("refills every %v, %d times; want every 30s for 7.5 min", w, maxRefills)
+	}
+}
+
+// A hole the API never fills is asked for again every refillWait, maxRefills
+// times. Then the indicator reads across it, and its rules say so.
+func TestHoleThatStaysIsAcceptedAfterMaxRefills(t *testing.T) {
+	const wait = 40 * time.Millisecond
 	h := newHarness(t, func(e *Engine) { e.refillWait = wait })
 	h.clock.set(at("15:03:01"))
 	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00"))
@@ -90,16 +101,19 @@ func TestHoleThatStaysIsAcceptedAfterFourRefills(t *testing.T) {
 	h.waitCalls(1)
 	h.live("XYZ", 50, "15:03:00", "15:03:02")
 	h.waitCalls(1 + maxRefills)
-	time.Sleep(16 * wait) // a fifth refill would wait 16 * wait
+	time.Sleep(5 * wait) // another refill would come within this
 	h.sync()
 	times := h.hist.callTimes()
 	if len(times) != 1+maxRefills {
 		t.Fatalf("%d calls, want %d: the warm-up and %d refills", len(times), 1+maxRefills, maxRefills)
 	}
 	for k := 1; k < len(times); k++ {
-		if gap, want := times[k].Sub(times[k-1]), wait<<(k-1); gap < want {
-			t.Fatalf("refill %d came %v after the call before, want at least %v", k, gap, want)
+		if gap := times[k].Sub(times[k-1]); gap < wait {
+			t.Fatalf("refill %d came %v after the call before, want at least %v", k, gap, wait)
 		}
+	}
+	if took, most := times[len(times)-1].Sub(times[1]), time.Duration(maxRefills-1)*wait*3/2; took > most {
+		t.Fatalf("the %d refills after the first took %v, want under %v: one every %v", maxRefills-1, took, most, wait)
 	}
 	h.live("XYZ", 50, "15:03:00", "15:03:40")
 	h.sync()
@@ -258,5 +272,334 @@ func TestLandingWhileARefillWaitsAsksNoOther(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := h.hist.askedFor(); !slices.Equal(got, []string{"XYZ 1min 3", "XYZ 1min 5"}) {
 		t.Fatalf("asked %v, want the two warm-ups only: a refill is already waiting", got)
+	}
+}
+
+// A late price for one minute of an open hole fills only that minute: the
+// rest of the hole is still missing, so the indicator still waits.
+func TestLateTickInsideAHoleKeepsItOpen(t *testing.T) {
+	h := newHarness(t, quickRefills)
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00")) // 2 minutes behind
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	release := h.hist.hold("XYZ 1min 3") // the refill waits
+	defer release()
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // the first live candle: 15:01 and 15:02 are missing
+	h.live("XYZ", 51, "15:04:00", "15:04:01") // closes 15:03 at 50
+	h.live("XYZ", 40, "15:02:00", "15:04:02") // late: a 15:02 price; 15:01 is still missing
+	h.live("XYZ", 52, "15:04:00", "15:04:03")
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts %+v, want none while 15:01 is missing", as)
+	}
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:02:00"))
+	release()
+	h.waitCalls(2)
+	h.live("XYZ", 52, "15:04:00", "15:04:30")
+	h.sync()
+	as := h.alertsOf("u1")
+	if want := (12.0 + 13 + 50) / 3; len(as) != 1 || !near(as[0].Values[sma3], want) {
+		t.Fatalf("alerts %+v, want one with sma %v: 15:01 and 15:02 from the refill, 15:03 live", as, want)
+	}
+}
+
+// killWithHoleOpen runs sma(3) on XYZ into a hole the API has not filled yet
+// (15:01 and 15:02 missing, 15:03 live at 50) and stops the engine while
+// its refill waits, as a kill would: the refill never lands.
+func killWithHoleOpen(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t, quickRefills)
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00")) // 2 minutes behind
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	release := h.hist.hold("XYZ 1min 3")
+	defer release()                           // after the kill: the refill stopped unpaid
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // the first live candle: 15:01 and 15:02 are missing
+	h.live("XYZ", 51, "15:04:00", "15:04:01") // closes 15:03 at 50
+	h.waitHist("no refill was asked", func(waiting, _ int) bool { return waiting == 1 })
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts %+v before the kill, want none while the hole is open", as)
+	}
+	h.shutdown()
+	return h
+}
+
+// A hole still open when the engine dies is a hole after the restart too:
+// the indicator was not ready, and it stays so until a refill fills the
+// hole. The live 15:03 saved before the kill must not hide the missing 15:02.
+func TestHoleOpenAtAKillIsRefilledAfterTheRestart(t *testing.T) {
+	h := killWithHoleOpen(t)
+	h.clock.set(at("15:04:05"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:01:00")) // 15:02 still missing
+	h.boot()
+	h.waitCalls(2) // the boot warm-up
+	release := h.hist.hold("XYZ 1min 3")
+	defer release()
+	h.hist.mu.Lock()
+	before := h.hist.waiting
+	h.hist.mu.Unlock()
+	h.live("XYZ", 52, "15:04:00", "15:04:07")
+	h.waitHist("no refill was asked after the restart", func(waiting, _ int) bool { return waiting == before+1 })
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts %+v, want none while 15:02 is missing", as)
+	}
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:02:00"))
+	release()
+	h.waitCalls(3)
+	h.live("XYZ", 52, "15:04:00", "15:04:30")
+	h.sync()
+	as := h.alertsOf("u1")
+	if want := (12.0 + 13 + 50) / 3; len(as) != 1 || !near(as[0].Values[sma3], want) {
+		t.Fatalf("alerts %+v, want one with sma %v: 15:01 and 15:02 from the refill, 15:03 saved live", as, want)
+	}
+}
+
+// After a restart, a series loaded from the database makes no indicator
+// ready that was not ready before until its boot warm-up lands: the saved
+// candles may lack minutes, and only the API shows which.
+func TestRestoredSeriesWaitsForItsBootWarmUp(t *testing.T) {
+	h := killWithHoleOpen(t)
+	h.clock.set(at("15:04:05"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:03:00")) // the API caught up
+	release := h.hist.hold("XYZ 1min 3")                                 // the boot warm-up waits
+	defer release()
+	h.boot()
+	h.live("XYZ", 52, "15:04:00", "15:04:07")
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts %+v, want none before the boot warm-up: the saved candles lack 15:01 and 15:02", as)
+	}
+	release()
+	h.waitCalls(2)
+	h.live("XYZ", 52, "15:04:00", "15:04:30")
+	h.sync()
+	as := h.alertsOf("u1")
+	if want := (12.0 + 13 + 14) / 3; len(as) != 1 || !near(as[0].Values[sma3], want) {
+		t.Fatalf("alerts %+v, want one with sma %v: the API's 15:01 to 15:03", as, want)
+	}
+}
+
+// dropReadyList rewrites the saved state of symbol as it was before ready
+// lists were saved: no "ready" key.
+func dropReadyList(t *testing.T, path, symbol string) {
+	t.Helper()
+	conn, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	var raw string
+	if err := conn.QueryRow(`SELECT state FROM symbol_state WHERE symbol = ?`, symbol).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var st map[string]any
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st["ready"]; !ok {
+		t.Fatalf("state %s has no ready list", raw)
+	}
+	delete(st, "ready")
+	out, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`UPDATE symbol_state SET state = ? WHERE symbol = ?`, string(out), symbol); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// State saved before ready lists existed marks indicators ready by their
+// candles at the first boot, as then: a value that was there stays, so a
+// rule that holds does not fire again.
+func TestStateWithoutAReadyListKeepsValuesByCount(t *testing.T) {
+	h := newHarness(t)
+	h.clock.set(at("15:00:30"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "14:59:00"))
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	h.live("XYZ", 50, "15:00:00", "15:00:31")
+	h.sync()
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("%d alerts before the restart, want 1", n)
+	}
+	h.shutdown()
+	dropReadyList(t, h.path, "XYZ")
+	release := h.hist.hold("XYZ 1min 3") // the boot warm-up waits
+	defer release()
+	h.boot()
+	h.live("XYZ", 50, "15:01:00", "15:01:05")
+	h.sync()
+	release()
+	h.waitCalls(2)
+	h.live("XYZ", 50, "15:01:00", "15:01:30")
+	h.sync()
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("%d alerts, want 1: the value stayed across the restart", n)
+	}
+}
+
+// A refill asks for what the series keeps when it goes out, not when it was
+// planned: a rule that needs more came meanwhile, and a smaller refill would
+// be thrown away, a credit and a try lost.
+func TestRefillAsksForWhatTheSeriesKeepsWhenItGoes(t *testing.T) {
+	h := newHarness(t, func(e *Engine) { e.refillWait = 200 * time.Millisecond })
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00"))
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // a hole: the refill waits 200 ms
+	h.sync()
+	h.rule("u1", smaRule("XYZ", "1min", 5)) // its warm-up lands first; the hole is still there
+	h.waitCalls(3)
+	if got := h.hist.askedFor(); len(got) < 3 || !slices.Equal(got[:3], []string{"XYZ 1min 3", "XYZ 1min 5", "XYZ 1min 5"}) {
+		t.Fatalf("asked %v, want the refill for 5: the series keeps 5 when it goes", got)
+	}
+}
+
+// A refill whose hole closed while it waited, here by the warm-up of a rule
+// that needs more, is not sent: it would only spend a credit.
+func TestRefillIsDroppedWhenTheHoleClosedMeanwhile(t *testing.T) {
+	const wait = 100 * time.Millisecond
+	h := newHarness(t, func(e *Engine) { e.refillWait = wait })
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00"))
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // a hole: the refill waits
+	h.sync()
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:02:00")) // the API caught up
+	h.rule("u1", smaRule("XYZ", "1min", 5))                              // its warm-up closes the hole
+	h.waitCalls(2)
+	time.Sleep(3 * wait)
+	if got := h.hist.askedFor(); !slices.Equal(got, []string{"XYZ 1min 3", "XYZ 1min 5"}) {
+		t.Fatalf("asked %v, want no refill: the warm-up for 5 closed the hole", got)
+	}
+}
+
+// A hole that has left the indicator's window holds nothing back: the
+// series keeps only what its indicators read, and none of that is missing.
+func TestHoleThatLeftTheWindowHoldsNothingBack(t *testing.T) {
+	h := newHarness(t, quickRefills)
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00")) // 2 minutes behind
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	release := h.hist.hold("XYZ 1min 3") // the refill never lands
+	defer release()
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // 15:01 and 15:02 are missing
+	h.live("XYZ", 51, "15:04:00", "15:04:01")
+	h.live("XYZ", 52, "15:05:00", "15:05:01")
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts %+v, want none while the hole is in the window", as)
+	}
+	h.live("XYZ", 53, "15:06:00", "15:06:01") // closes 15:05: the window is 15:03 to 15:05
+	h.sync()
+	as := h.alertsOf("u1")
+	if want := (50.0 + 51 + 52) / 3; len(as) != 1 || !near(as[0].Values[sma3], want) {
+		t.Fatalf("alerts %+v, want one with sma %v over the live 15:03 to 15:05", as, want)
+	}
+}
+
+// A series loaded from the database whose boot warm-up gives up counts its
+// saved candles as they are: the API will not show what they lack, and
+// waiting for it would leave the indicator without a value for good.
+func TestRestoredSeriesCountsAsItIsWhenItsWarmUpGivesUp(t *testing.T) {
+	h := killWithHoleOpen(t)
+	h.hist.mu.Lock()
+	h.hist.err = &market.APIError{Code: 400, Message: "symbol not found"} // refused: no retry
+	h.hist.mu.Unlock()
+	h.boot()
+	h.waitCalls(2)
+	h.live("XYZ", 52, "15:04:00", "15:04:07")
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 1 {
+		t.Fatalf("alerts %+v, want one: with no warm-up coming, the saved candles count", as)
+	}
+}
+
+// A refill does not go while another warm-up of its series is on its way,
+// such as one a new rule asked for that waits for a credit: that one brings
+// the API's newest candles, and its landing checks the hole again and plans
+// the next refill.
+func TestRefillWaitsForAWarmUpOnItsWay(t *testing.T) {
+	const wait = 100 * time.Millisecond
+	h := newHarness(t, func(e *Engine) { e.refillWait = wait })
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00")) // 2 minutes behind
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // a hole: the refill waits
+	h.sync()
+	release := h.hist.hold("XYZ 1min 5") // the warm-up for 5 waits, as for a credit
+	defer release()
+	h.rule("u1", smaRule("XYZ", "1min", 5))
+	h.waitHist("the warm-up for 5 did not start", func(waiting, _ int) bool { return waiting == 1 })
+	time.Sleep(2 * wait) // the refill's time comes while it waits
+	release()            // it lands; the hole is still open
+	h.waitCalls(3)
+	times, asked := h.hist.callTimes(), h.hist.askedFor()
+	if !slices.Equal(asked[:3], []string{"XYZ 1min 3", "XYZ 1min 5", "XYZ 1min 5"}) {
+		t.Fatalf("asked %v, want the warm-ups for 3 and 5, then one refill for 5", asked)
+	}
+	if gap := times[2].Sub(times[1]); gap < wait {
+		t.Fatalf("the refill came %v after the warm-up for 5, want at least %v: it went while that one was on its way", gap, wait)
+	}
+}
+
+func TestRefillLandingKeepsCountingAWarmUpOnItsWay(t *testing.T) {
+	const wait = 100 * time.Millisecond
+	h := newHarness(t, func(e *Engine) { e.refillWait = wait })
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00")) // 2 minutes behind
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	releaseRefill := h.hist.hold("XYZ 1min 3") // the refill waits, as for a credit
+	defer releaseRefill()
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // a hole: a refill goes
+	h.waitHist("the refill did not start", func(waiting, _ int) bool { return waiting == 1 })
+	release := h.hist.hold("XYZ 1min 5") // and so does the warm-up for 5
+	defer release()
+	h.rule("u1", smaRule("XYZ", "1min", 5))
+	h.waitHist("the warm-up for 5 did not start", func(waiting, _ int) bool { return waiting == 2 })
+	releaseRefill()      // the refill lands; the hole is still open
+	time.Sleep(2 * wait) // the next refill's time comes while the warm-up for 5 waits
+	release()
+	h.waitCalls(4)
+	times, asked := h.hist.callTimes(), h.hist.askedFor()
+	if !slices.Equal(asked[:4], []string{"XYZ 1min 3", "XYZ 1min 3", "XYZ 1min 5", "XYZ 1min 5"}) {
+		t.Fatalf("asked %v, want the warm-up for 3, its refill, the warm-up for 5, then one refill for 5", asked)
+	}
+	if gap := times[3].Sub(times[2]); gap < wait {
+		t.Fatalf("the next refill came %v after the warm-up for 5, want at least %v: it went while that one was on its way", gap, wait)
+	}
+}
+
+func TestRefillGoesAFullWaitAfterTheLastLanding(t *testing.T) {
+	const wait = 400 * time.Millisecond
+	h := newHarness(t, func(e *Engine) { e.refillWait = wait })
+	h.clock.set(at("15:03:01"))
+	h.hist.setCandles("XYZ 1min", minuteCandles("14:50:00", "15:00:00")) // 2 minutes behind
+	h.rule("u1", smaRule("XYZ", "1min", 3))
+	h.waitCalls(1)
+	h.live("XYZ", 50, "15:03:00", "15:03:02") // a hole: the refill waits
+	h.sync()
+	time.Sleep(wait / 2)
+	h.rule("u1", smaRule("XYZ", "1min", 5)) // its warm-up lands halfway; the hole is still there
+	h.waitCalls(3)
+	times, asked := h.hist.callTimes(), h.hist.askedFor()
+	if !slices.Equal(asked[:3], []string{"XYZ 1min 3", "XYZ 1min 5", "XYZ 1min 5"}) {
+		t.Fatalf("asked %v, want the warm-ups for 3 and 5, then one refill for 5", asked)
+	}
+	switch gap := times[2].Sub(times[1]); {
+	case gap < wait:
+		t.Fatalf("the refill came %v after the warm-up for 5 landed, want at least %v: the API had just been asked", gap, wait)
+	case gap >= wait*5/4:
+		t.Fatalf("the refill came %v after the warm-up for 5 landed, want about %v: it waited longer than needed", gap, wait)
 	}
 }

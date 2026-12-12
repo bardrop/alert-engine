@@ -183,7 +183,7 @@ func (s *Stream) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if out.received {
+		if !out.last.IsZero() {
 			backoff = time.Second
 		}
 		if out.answered {
@@ -196,7 +196,13 @@ func (s *Stream) Run(ctx context.Context) error {
 		} else {
 			backoff = min(backoff*2, 5*time.Second)
 		}
-		s.log.Warn("market stream disconnected", "err", s.redact(err), "retry_in", wait.String())
+		// How long the connection was silent tells a dead one from one that
+		// still sent prices but stopped answering.
+		attrs := []any{"err", s.redact(err), "retry_in", wait.String()}
+		if !out.last.IsZero() {
+			attrs = append(attrs, "last_message_ago", time.Since(out.last).Round(time.Millisecond).String())
+		}
+		s.log.Warn("market stream disconnected", attrs...)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -223,9 +229,9 @@ func (s *Stream) waitForSymbols(ctx context.Context) error {
 
 // outcome is how a connection went.
 type outcome struct {
-	connected bool // the connection opened
-	received  bool // a message came
-	answered  bool // Twelve Data answered a subscribe or a heartbeat
+	connected bool      // the connection opened
+	last      time.Time // when the last message came; zero: none
+	answered  bool      // Twelve Data answered a subscribe or a heartbeat
 }
 
 // errUnanswered means Twelve Data stopped answering a connection's events.
@@ -300,14 +306,18 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 	defer func() { _ = conn.CloseNow() }()
 	conn.SetReadLimit(1 << 20)
 
-	var got atomic.Bool
-	defer func() { out.received = got.Load() }()
+	var last atomic.Int64 // unix ns of the last message; 0: none
+	defer func() {
+		if n := last.Load(); n != 0 {
+			out.last = time.Unix(0, n)
+		}
+	}()
 	subscribed := make(chan struct{}, 1) // a subscribe-status came
 	beat := make(chan struct{}, 1)       // a heartbeat reply came
 	full := make(chan struct{}, 1)       // Twelve Data refused a symbol because the key is full
 	readErr := make(chan error, 1)
 	hand := &handOver{}
-	go func() { readErr <- s.read(ctx, conn, &got, hand, subscribed, beat, full) }()
+	go func() { readErr <- s.read(ctx, conn, &last, hand, subscribed, beat, full) }()
 	// quiet is the time since t, spent then being what hand had spent, that
 	// the reader was free to read: Twelve Data's silence, not the engine's.
 	quiet := func(t time.Time, spentThen time.Duration) time.Duration {
@@ -679,8 +689,9 @@ func keyFull(message string) bool { return strings.Contains(message, "no credits
 // talking). It records what each subscribe-status took and refused, then
 // signals subscribed, and full if a refusal was for a full key; it signals
 // beat on each heartbeat or unsubscribe reply: either shows the connection
-// is alive. The time it spends handing prices to onTick goes on hand.
-func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool, hand *handOver,
+// is alive. The time it spends handing prices to onTick goes on hand, and
+// when each message came on last.
+func (s *Stream) read(ctx context.Context, conn *websocket.Conn, last *atomic.Int64, hand *handOver,
 	subscribed, beat, full chan<- struct{}) error {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, s.readTimeout)
@@ -693,7 +704,7 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 			return err
 		}
 		received := time.Now()
-		got.Store(true)
+		last.Store(received.UnixNano())
 		var m message
 		if err := json.Unmarshal(data, &m); err != nil {
 			s.log.Warn("market stream: bad message", "err", err)

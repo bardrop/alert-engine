@@ -309,8 +309,12 @@ func (r *repository) commit(ctx context.Context, b *batch) (err error) {
 		if s.dropped {
 			continue
 		}
-		st := symbolState{Price: s.price, Time: unixNano(s.time), Minute: unixNano(s.minute), NoPrice: !s.ticked && !s.time.IsZero()}
+		st := symbolState{Price: s.price, Time: unixNano(s.time), Minute: unixNano(s.minute), NoPrice: !s.ticked && !s.time.IsZero(),
+			Ready: map[string][]string{}}
 		for interval, sr := range s.series {
+			if keys := sr.readyKeys(); len(keys) > 0 {
+				st.Ready[interval] = keys
+			}
 			if sr.open != nil {
 				if st.Open == nil {
 					st.Open = map[string]savedCandle{}

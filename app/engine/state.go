@@ -63,6 +63,11 @@ type symbolState struct {
 	// interval: a series it filled short (the API had no more) is still full
 	// after a restart, so its indicators keep giving values.
 	Warmed map[string]int `json:"warmed,omitempty"`
+	// Ready names the indicator instances that were ready, by interval: a
+	// restart marks them ready again, and no others (see series.full). It is
+	// always written, so state saved before it existed is told by its
+	// absence.
+	Ready map[string][]string `json:"ready"`
 	// NoPrice marks an EVAL: symbol dropped once: Time and Minute only keep
 	// its ticks in order, there is no price.
 	NoPrice bool `json:"no_price,omitempty"`

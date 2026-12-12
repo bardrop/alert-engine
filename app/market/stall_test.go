@@ -3,6 +3,8 @@ package market
 import (
 	"log/slog"
 	"net/http/httptest"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -113,5 +115,44 @@ func TestStreamTakesAnUnsubscribeReplyAsLife(t *testing.T) {
 	waitFor(t, "B taken", func() bool { return st.is("B", true) })
 	if l := fake.life(); len(l) != 1 || !l[0].closed.IsZero() {
 		t.Fatalf("connections %+v, want the first one still open: unsubscribe replies kept coming, so it was alive\nlog = %s", l, logs.String())
+	}
+}
+
+// When a connection ends, the log says how long ago its last message came: a
+// connection that stops answering while its prices still come differs from
+// one that went silent.
+func TestStreamDisconnectLogSaysWhenTheLastMessageCame(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string {
+			if conn == 0 && symbols != "A" {
+				return nil // stalled
+			}
+			return []string{subscribeOK(symbols)}
+		},
+		prices: keepSending("A"),
+	}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	var logs logBuffer
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.replyTimeout, s.unansweredWait = 200*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B") // no reply on this connection
+	waitFor(t, "a disconnect", func() bool { return strings.Contains(logs.String(), "market stream disconnected") })
+	var line string
+	for l := range strings.Lines(logs.String()) {
+		if strings.Contains(l, "market stream disconnected") {
+			line = l
+			break
+		}
+	}
+	m := regexp.MustCompile(`last_message_ago=(\S+)`).FindStringSubmatch(line)
+	if m == nil {
+		t.Fatalf("log line %q has no last_message_ago", line)
+	}
+	if ago, err := time.ParseDuration(m[1]); err != nil || ago > 150*time.Millisecond {
+		t.Fatalf("last_message_ago=%s (%v), want under 150ms: prices came every 20ms until the end", m[1], err)
 	}
 }
