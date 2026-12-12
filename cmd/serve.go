@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/bardrop/alert-engine/app/news"
 	"github.com/bardrop/alert-engine/app/quote"
 	"github.com/bardrop/alert-engine/app/rule"
+	"github.com/bardrop/alert-engine/app/symbol"
 	"github.com/bardrop/alert-engine/app/ui"
 	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
@@ -79,6 +81,11 @@ func serve(ctx context.Context, cfg config) error {
 	worker := daily.NewWorker(daily.NewService(dailyData), conn, log)
 	newsWorker := news.NewWorker(newsData, conn, log)
 	rules := rule.NewService(rule.NewRepository(conn), eng, worker, newsWorker)
+	// The symbol list's disk copy sits next to the DB and loads before the
+	// server listens, so a restart takes rules at once.
+	symbols := symbol.NewCatalog(filepath.Join(filepath.Dir(cfg.DBPath), "symbols.txt"),
+		symbol.NewFetcher(cfg.RESTURL, cfg.APIKey).Fetch, log)
+	rules.CheckSymbols(symbols, engine.EvalPrefix)
 	all, err := rules.All(ctx)
 	if err != nil {
 		return err
@@ -108,6 +115,7 @@ func serve(ctx context.Context, cfg config) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return eng.Run(ctx) })
+	g.Go(func() error { return symbols.Run(ctx) }) // with or without a key: the lists are free
 	if cfg.APIKey != "" {
 		g.Go(func() error { return stream.Run(ctx) })
 		g.Go(func() error { return worker.Run(ctx) })

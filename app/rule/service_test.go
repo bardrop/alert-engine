@@ -3,7 +3,12 @@ package rule
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/bardrop/alert-engine/app/symbol"
 )
 
 type recorder struct{ added, removed []string }
@@ -91,5 +96,58 @@ func TestCreateBodyErrors(t *testing.T) {
 	// Space after the object is fine.
 	if _, err := svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":["AAPL"],`+cond+"}\n \t")); err != nil {
 		t.Fatalf("trailing space: %v", err)
+	}
+}
+
+const price = `"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}`
+
+func TestCreateRefusesSymbolsTwelveDataDoesNotKnow(t *testing.T) {
+	rec := &recorder{}
+	_, svc := newTestAPI(t, rec)
+	svc.CheckSymbols(symbol.NewList([]string{"AAPL", "ETH/USD", "DOGE/USD", "AUD/USD"}), "EVAL:")
+	tests := []struct {
+		symbols, want string
+	}{
+		{`["eth/usd"]`, `symbols[0]: "eth/usd" is not a symbol; use "ETH/USD"`},
+		{`["AAPL","DOGE/USD:Binance"]`, `symbols[1]: "DOGE/USD:Binance" has an exchange suffix, which is not supported; use the plain symbol "DOGE/USD"`},
+		{`["AUDUSD"]`, `symbols[0]: "AUDUSD" is an unknown symbol; check the spelling (forex and crypto use a slash, e.g. "AUD/USD")`},
+	}
+	for _, tt := range tests {
+		_, err := svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":`+tt.symbols+`,`+price+`}`))
+		var verr *ValidationError
+		if !errors.As(err, &verr) || verr.Reason != tt.want {
+			t.Errorf("symbols %s: error = %v\nwant %s", tt.symbols, err, tt.want)
+		}
+	}
+	if len(rec.added) != 0 {
+		t.Errorf("listeners told about refused rules: %v", rec.added)
+	}
+	// EVAL: symbols are fed by POST /eval/ticks, not Twelve Data.
+	if _, err := svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":["ETH/USD","EVAL:A"],`+price+`}`)); err != nil {
+		t.Fatalf("known symbols: %v", err)
+	}
+}
+
+// Never fail open: before the list loads, a rule on a market symbol gets
+// 503, not 201.
+func TestCreateWaitsForTheSymbolList(t *testing.T) {
+	_, svc := newTestAPI(t)
+	noList := symbol.NewCatalog(filepath.Join(t.TempDir(), "symbols.txt"), nil, slog.New(slog.DiscardHandler))
+	svc.CheckSymbols(noList, "EVAL:")
+
+	_, err := svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":["EVAL:A","AAPL"],`+price+`}`))
+	var uerr *UnavailableError
+	if !errors.As(err, &uerr) || uerr.RetryAfter != 30*time.Second ||
+		uerr.Reason != `symbols[1]: "AAPL" can't be checked yet, as the list of Twelve Data symbols is still loading; retry in 30 seconds` {
+		t.Fatalf("error = %#v, want *UnavailableError", err)
+	}
+	// A request with a lasting problem gets its 400 first.
+	_, err = svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":["AAPL"],"condition":{}}`))
+	if verr := (*ValidationError)(nil); !errors.As(err, &verr) {
+		t.Fatalf("bad condition: error = %v, want *ValidationError", err)
+	}
+	// EVAL: symbols need no list.
+	if _, err := svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":["EVAL:A"],`+price+`}`)); err != nil {
+		t.Fatalf("EVAL: only: %v", err)
 	}
 }

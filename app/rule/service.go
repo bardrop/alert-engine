@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/symbol"
 )
 
 const (
@@ -22,8 +23,10 @@ const (
 
 // Service validates and stores rules, then tells the listeners.
 type Service struct {
-	repo      *Repository
-	listeners []Listener
+	repo       *Repository
+	listeners  []Listener
+	symbols    SymbolChecker // nil: symbols are not checked against a list
+	skipPrefix string        // symbols with this prefix are not checked
 }
 
 // NewService returns a Service. Listeners are told about every change after
@@ -31,6 +34,31 @@ type Service struct {
 func NewService(repo *Repository, listeners ...Listener) *Service {
 	return &Service{repo: repo, listeners: listeners}
 }
+
+// SymbolChecker says whether Twelve Data knows a symbol; *symbol.Catalog is
+// one.
+type SymbolChecker interface {
+	// Check returns nil for a known symbol, symbol.ErrNotLoaded while no list
+	// is loaded, and otherwise an error that says how to fix the symbol.
+	Check(sym string) error
+}
+
+// CheckSymbols makes Create refuse a symbol that check does not know, as a
+// rule on it could never fire. Symbols that start with skipPrefix are not
+// checked: the engine's EVAL: symbols get ticks only from POST /eval/ticks.
+// Call it before serving.
+func (s *Service) CheckSymbols(check SymbolChecker, skipPrefix string) {
+	s.symbols, s.skipPrefix = check, skipPrefix
+}
+
+// UnavailableError means a rule can't be checked yet; the client should
+// send it again after RetryAfter. It is a 503 with a Retry-After header.
+type UnavailableError struct {
+	Reason     string
+	RetryAfter time.Duration
+}
+
+func (e *UnavailableError) Error() string { return e.Reason }
 
 type createRequest struct {
 	Name      string          `json:"name"`
@@ -46,6 +74,9 @@ func (s *Service) Create(ctx context.Context, userID string, body []byte) (Rule,
 	}
 	x, err := validate(req)
 	if err != nil {
+		return Rule{}, err
+	}
+	if err := s.checkSymbols(x.Symbols); err != nil {
 		return Rule{}, err
 	}
 	x.ID = newID()
@@ -123,6 +154,32 @@ func validate(req createRequest) (Rule, error) {
 		Parsed:    parsed,
 		Kind:      parsed.Kind,
 	}, nil
+}
+
+// checkSymbols refuses a symbol Twelve Data does not know. It runs after
+// validate, so a request with a lasting problem gets its 400, not a 503.
+func (s *Service) checkSymbols(symbols []string) error {
+	if s.symbols == nil {
+		return nil
+	}
+	for i, sym := range symbols {
+		if s.skipPrefix != "" && strings.HasPrefix(sym, s.skipPrefix) {
+			continue
+		}
+		err := s.symbols.Check(sym)
+		switch {
+		case err == nil:
+		case errors.Is(err, symbol.ErrNotLoaded):
+			return &UnavailableError{
+				Reason: fmt.Sprintf("symbols[%d]: %q can't be checked yet, as the list of Twelve Data symbols is still loading; retry in %d seconds",
+					i, sym, int(symbol.RetryAfter/time.Second)),
+				RetryAfter: symbol.RetryAfter,
+			}
+		default:
+			return &ValidationError{fmt.Sprintf("symbols[%d]: %v", i, err)}
+		}
+	}
+	return nil
 }
 
 // List returns a user's rules, oldest first.

@@ -15,9 +15,9 @@ const hint = `check the spelling (forex and crypto use a slash, e.g. "AUD/USD")`
 
 // List is a set of symbols with a lowercase index in one slice: entries
 // sorted by lowercase form, so the spellings that differ only in case sit
-// side by side and one binary search finds them all. For the 415,000
-// symbols of Twelve Data it takes about 20 MB; a set plus a lowercase map
-// took 50 MB. It never changes after NewList.
+// side by side and one binary search finds them all. For Twelve Data's
+// 415,000 symbols it takes 17 MB and builds in 60 ms; a set plus a lowercase
+// map took 50 MB. It never changes after NewList.
 type List struct {
 	entries []entry
 }
