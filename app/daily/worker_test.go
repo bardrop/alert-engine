@@ -134,6 +134,18 @@ func (f *failingSource) Fundamentals(ctx context.Context, endpoint, symbol strin
 	return f.Source.Fundamentals(ctx, endpoint, symbol)
 }
 
+// slowSource makes the time series call take d on the worker's clock.
+type slowSource struct {
+	Source
+	clock *time.Time
+	d     time.Duration
+}
+
+func (s *slowSource) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
+	*s.clock = s.clock.Add(s.d)
+	return s.Source.TimeSeries(ctx, symbol, interval, n)
+}
+
 func TestWorkerFiresOnceOnTheLastClosedCandle(t *testing.T) {
 	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
 	r := h.create("d", priceAbove0)
@@ -149,6 +161,20 @@ func TestWorkerFiresOnceOnTheLastClosedCandle(t *testing.T) {
 	}
 	if a.Values["price"] != 338.64999 || a.Values["earnings.earnings.0.surprise_prc"] != 6.06 {
 		t.Fatalf("values = %v", a.Values)
+	}
+}
+
+// detected_at is when the data arrived, not when the fetch began.
+func TestWorkerDetectedAtIsAfterTheFetch(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	clock := testNow
+	h.worker.now = func() time.Time { return clock }
+	h.src.Source = &slowSource{Source: h.src.Source, clock: &clock, d: 2 * time.Second}
+	h.create("d", priceAbove0)
+	h.pass()
+	as := h.alerts()
+	if want := testNow.Add(2 * time.Second); len(as) != 1 || !as[0].DetectedAt.Equal(want) {
+		t.Fatalf("alerts = %+v, want one detected at %v, after the fetch", as, want)
 	}
 }
 

@@ -207,6 +207,7 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 		}
 		e.data, e.fetched, e.due = d, now, nextClose(d, now)
 	}
+	detected := w.now() // after the data arrived, which can take a while
 	var updates []rule.StateUpdate
 	next := map[string]condition.State{}
 	for _, r := range rules {
@@ -225,7 +226,7 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 				RuleID:      r.ID,
 				Symbol:      symbol,
 				TriggeredAt: candleTime(h.Date),
-				DetectedAt:  now,
+				DetectedAt:  detected,
 				Values:      alert.Numbers(h.Values),
 			})
 		}
