@@ -3,6 +3,7 @@ package quote
 
 import (
 	"context"
+	"log/slog"
 	"errors"
 	"fmt"
 	"strings"
@@ -45,6 +46,7 @@ type Quote struct {
 type Service struct {
 	live Live
 	src  Source
+	log  *slog.Logger
 	asks singleflight.Group // one API call per symbol at a time
 
 	mu     sync.Mutex
@@ -57,9 +59,10 @@ type refusal struct {
 	reason string
 }
 
-// NewService returns a Service.
-func NewService(live Live, src Source) *Service {
-	return &Service{live: live, src: src, misses: map[string]refusal{}}
+// NewService returns a Service that logs to log the asks that failed for a
+// reason other than Twelve Data refusing the symbol.
+func NewService(live Live, src Source, log *slog.Logger) *Service {
+	return &Service{live: live, src: src, log: log, misses: map[string]refusal{}}
 }
 
 // Miss is a symbol with no price, and why.
@@ -136,9 +139,12 @@ func (s *Service) ask(ctx context.Context, symbol string) (Quote, error) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), askTimeout)
 		defer cancel()
 		p, asOf, err := s.src.Price(ctx, symbol)
-		if market.Rejected(err) {
+		switch {
+		case market.Rejected(err):
 			msg, _ := apiMessage(err)
 			s.miss(symbol, msg)
+		case err != nil: // the client sees only "market data failed"
+			s.log.Warn("price ask failed", "symbol", symbol, "err", err)
 		}
 		return Quote{symbol, p, asOf}, err
 	})

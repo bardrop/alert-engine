@@ -15,7 +15,7 @@ import (
 func TestQuotesEndpoint(t *testing.T) {
 	at := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
 	r := web.NewRouter(slog.New(slog.DiscardHandler))
-	NewController(NewService(fakeLive{"EVAL:A": {Price: 1.5, AsOf: at}}, &fakeSource{})).Register(&r.RouterGroup)
+	NewController(NewService(fakeLive{"EVAL:A": {Price: 1.5, AsOf: at}}, &fakeSource{}, discard)).Register(&r.RouterGroup)
 	get := func(query string) (int, string) {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/quotes?"+query, nil))

@@ -1,9 +1,12 @@
 package quote
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -11,6 +14,27 @@ import (
 
 	"github.com/bardrop/alert-engine/app/market"
 )
+
+var discard = slog.New(slog.DiscardHandler)
+
+// A failed ask that is not Twelve Data refusing the symbol (a network error,
+// a 5xx) is logged, as the client sees only "market data failed". A refusal
+// is the symbol's own problem and is not.
+func TestFailedAskIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	src := &fakeSource{errs: map[string]error{"AAPL": errors.New("dial tcp 10.0.0.1:443: connection refused")}}
+	s := NewService(fakeLive{}, src, slog.New(slog.NewTextHandler(&buf, nil)))
+	if _, missing := s.Quotes(context.Background(), []string{"AAPL", "NOPE"}); len(missing) != 2 {
+		t.Fatalf("missing = %v, want AAPL and NOPE", missing)
+	}
+	log := buf.String()
+	if !strings.Contains(log, "AAPL") || !strings.Contains(log, "connection refused") {
+		t.Fatalf("log = %q, want the AAPL failure", log)
+	}
+	if strings.Contains(log, "NOPE") {
+		t.Errorf("log = %q, want no line for a symbol Twelve Data refused", log)
+	}
+}
 
 // fakeLive is the engine's last ticks.
 type fakeLive map[string]Quote
@@ -70,7 +94,7 @@ func TestFreshLiveTickNeedsNoAPICall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tick := time.Now().Add(-time.Minute)
 		src := &fakeSource{}
-		s := NewService(fakeLive{"BTC/USD": {Price: 90000, AsOf: tick}}, src)
+		s := NewService(fakeLive{"BTC/USD": {Price: 90000, AsOf: tick}}, src, discard)
 
 		got, missing := s.Quotes(t.Context(), []string{"BTC/USD"})
 		if want := []Quote{{"BTC/USD", 90000, tick}}; !same(got, want) || len(missing) != 0 {
@@ -85,7 +109,7 @@ func TestFreshLiveTickNeedsNoAPICall(t *testing.T) {
 func TestOldOrMissingTickAsksTheAPIInOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45, "MSFT": 412.1}}
-		s := NewService(fakeLive{"AAPL": {Price: 330, AsOf: time.Now().Add(-fresh)}}, src)
+		s := NewService(fakeLive{"AAPL": {Price: 330, AsOf: time.Now().Add(-fresh)}}, src, discard)
 
 		got, _ := s.Quotes(t.Context(), []string{"MSFT", "AAPL"})
 		want := []Quote{{"MSFT", 412.1, time.Now()}, {"AAPL", 338.45, time.Now()}}
@@ -103,7 +127,7 @@ func TestAPIFailureFallsBackToTheOldTick(t *testing.T) {
 		old := time.Now().Add(-time.Hour)
 		down := errors.New("connection refused")
 		src := &fakeSource{errs: map[string]error{"AAPL": down, "MSFT": down}}
-		s := NewService(fakeLive{"AAPL": {Price: 330, AsOf: old}}, src)
+		s := NewService(fakeLive{"AAPL": {Price: 330, AsOf: old}}, src, discard)
 
 		got, missing := s.Quotes(t.Context(), []string{"AAPL", "MSFT"})
 		if want := []Quote{{"AAPL", 330, old}}; !same(got, want) {
@@ -122,7 +146,7 @@ func TestEvalSymbolUsesOnlyItsTick(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		old := time.Now().Add(-time.Hour)
 		src := &fakeSource{}
-		s := NewService(fakeLive{"EVAL:A": {Price: 101, AsOf: old}}, src)
+		s := NewService(fakeLive{"EVAL:A": {Price: 101, AsOf: old}}, src, discard)
 
 		got, missing := s.Quotes(t.Context(), []string{"EVAL:A", "EVAL:B"})
 		if want := []Quote{{"EVAL:A", 101, old}}; !same(got, want) {
@@ -141,7 +165,7 @@ func TestEvalSymbolUsesOnlyItsTick(t *testing.T) {
 func TestUnknownSymbolIsNotAskedForAgainForAWhile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &fakeSource{}
-		s := NewService(fakeLive{}, src)
+		s := NewService(fakeLive{}, src, discard)
 
 		reasons := []string{notHere}
 		for range 2 {
@@ -168,7 +192,7 @@ func TestUnknownSymbolIsNotAskedForAgainForAWhile(t *testing.T) {
 func TestCanceledCallerDoesNotFailTheSharedAsk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45}, delay: time.Second}
-		s := NewService(fakeLive{}, src)
+		s := NewService(fakeLive{}, src, discard)
 
 		first, cancel := context.WithCancel(t.Context())
 		go s.Quotes(first, []string{"AAPL"})
@@ -196,7 +220,7 @@ func TestCanceledCallerDoesNotFailTheSharedAsk(t *testing.T) {
 func TestSharedAskHasItsOwnTimeLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &fakeSource{delay: time.Hour}
-		s := NewService(fakeLive{}, src)
+		s := NewService(fakeLive{}, src, discard)
 
 		s.Quotes(t.Context(), []string{"AAPL"})
 		synctest.Wait() // let the first ask finish, if it can
@@ -212,7 +236,7 @@ func TestSharedAskHasItsOwnTimeLimit(t *testing.T) {
 func TestGoneCallerStartsNoAsk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45}}
-		s := NewService(fakeLive{}, src)
+		s := NewService(fakeLive{}, src, discard)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
@@ -230,7 +254,7 @@ func TestGoneCallerStartsNoAsk(t *testing.T) {
 func TestSlowAPIDoesNotHoldThePage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		s := NewService(fakeLive{}, &fakeSource{delay: time.Hour})
+		s := NewService(fakeLive{}, &fakeSource{delay: time.Hour}, discard)
 
 		got, missing := s.Quotes(t.Context(), []string{"AAPL", "MSFT"})
 		if want := []Miss{{"AAPL", busy}, {"MSFT", busy}}; len(got) != 0 || !slices.Equal(missing, want) {
@@ -247,7 +271,7 @@ func TestEverySymbolWithoutAPriceSaysWhy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limited := &market.APIError{Code: 429, Message: "You have run out of API credits for the current minute"}
 		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45}, errs: map[string]error{"MSFT": limited}}
-		s := NewService(fakeLive{}, src)
+		s := NewService(fakeLive{}, src, discard)
 
 		got, missing := s.Quotes(t.Context(), []string{"NOPE", "AAPL", "EVAL:B", "MSFT"})
 		if want := []Quote{{"AAPL", 338.45, time.Now()}}; !same(got, want) {
