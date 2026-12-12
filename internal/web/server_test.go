@@ -69,3 +69,30 @@ func TestInternalHidesAndLogsError(t *testing.T) {
 		t.Fatalf("error not logged: %s", logs.String())
 	}
 }
+
+// A body on GET or DELETE would be ignored without a word, so it is a 400.
+func TestBodyOnGetOrDeleteIs400(t *testing.T) {
+	r := NewRouter(slog.New(slog.DiscardHandler))
+	for _, m := range []string{"GET", "DELETE", "POST"} {
+		r.Handle(m, "/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	}
+	for _, tt := range []struct {
+		method, body string
+		want         int
+	}{
+		{"GET", `{"since":"2026-12-01"}`, 400},
+		{"DELETE", `{"rule_id":"r1"}`, 400},
+		{"GET", "", 204},
+		{"DELETE", "", 204},
+		{"POST", `{}`, 204},
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(tt.method, "/x", strings.NewReader(tt.body)))
+		if w.Code != tt.want {
+			t.Errorf("%s with body %q = %d, want %d", tt.method, tt.body, w.Code, tt.want)
+		}
+		if tt.want == 400 && !strings.Contains(w.Body.String(), tt.method+" takes no body") {
+			t.Errorf("%s: error = %s, want it to say %s takes no body", tt.method, w.Body.String(), tt.method)
+		}
+	}
+}

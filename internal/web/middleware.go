@@ -44,6 +44,21 @@ func RequestLog(log *slog.Logger) gin.HandlerFunc {
 	}
 }
 
+// NoBody answers 400 for a GET, HEAD or DELETE that has a body: no handler
+// reads one, so it would be ignored without a word.
+func NoBody() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.Request.Method {
+		case http.MethodGet, http.MethodHead, http.MethodDelete:
+			if c.Request.ContentLength != 0 { // -1 is a body of unknown length
+				Error(c, http.StatusBadRequest, "%s takes no body; send the request without one, and options in the query string", c.Request.Method)
+				return
+			}
+		}
+		c.Next()
+	}
+}
+
 // BodyLimit caps the request body; reading past it fails and the handler returns 400.
 func BodyLimit(n int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
