@@ -27,6 +27,7 @@ type fakeHistory struct {
 	gates   map[string]chan struct{} // calls for "symbol interval n" wait until it is closed
 	waiting int                      // calls that waited at a gate, as for a credit
 	stopped int                      // calls whose context ended first: they spent nothing
+	times   []time.Time              // when each call that counts came
 }
 
 func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
@@ -53,6 +54,7 @@ func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n
 	}
 	f.calls++
 	f.asked = append(f.asked, fmt.Sprint(symbol, " ", interval, " ", n))
+	f.times = append(f.times, time.Now())
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -227,6 +229,7 @@ func TestCandlesSurviveRestart(t *testing.T) {
 // Live symbols warm up from the API, so an indicator is ready at once.
 func TestLiveWarmUp(t *testing.T) {
 	h := newHarness(t)
+	awayFromEdge(time.Minute)
 	now := time.Now().UTC()
 	minute := now.Truncate(time.Minute)
 	h.hist.candles = map[string][]market.Candle{"BTC/USD 1min": {

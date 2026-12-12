@@ -49,12 +49,21 @@ type series struct {
 	added   []candle // closed since the last commit
 	trimmed bool     // the oldest candles were dropped
 	rewrite bool     // the history was replaced (warm-up)
+
+	// Where the warm-up meets the live candles, in this process (see gap).
+	liveFrom  int64 // start of the bucket of the first live tick; 0 before it
+	fetched   int64 // unix ns when the warm-up applied last was fetched; 0 before one lands
+	apiEnd    int64 // start of the newest candle that warm-up had
+	refills   int   // warm-ups asked again for the gap found last
+	refilling bool  // one of them is on its way
+	accepted  bool  // the gap stayed after maxRefills: indicators read across it
 }
 
 type instance struct {
-	spec condition.IndicatorSpec
-	need int // closed candles it needs: indicator.Need
-	ind  indicator.Indicator
+	spec  condition.IndicatorSpec
+	need  int // closed candles it needs: indicator.Need
+	ind   indicator.Indicator
+	ready bool // it was full once; it stays so (see full)
 }
 
 // instanceKey names an indicator instance: the spec without its output, as
@@ -188,9 +197,52 @@ func (sr *series) need() int {
 // full reports whether the series holds the history in needs: that many
 // closed candles, or a landed warm-up that asked for that many (the API may
 // have fewer). Before that, a live indicator is seeded too recently to match
-// the API, so it gives no value.
+// the API, so it gives no value. A landed warm-up counts only once a live
+// candle shows it has no gap before it. Once full, an instance stays so: a
+// missing value reads as false, so a value that went and came back would
+// fire a level rule twice.
 func (sr *series) full(in *instance) bool {
-	return len(sr.closed) >= in.need || sr.warmed >= in.need
+	if !in.ready {
+		in.ready = !sr.unsure() && (len(sr.closed) >= in.need || sr.warmed >= in.need)
+	}
+	return in.ready
+}
+
+// unsure reports whether the history may lack candles: a warm-up landed
+// but no live candle came yet to show where it ends, or a gap is open.
+func (sr *series) unsure() bool {
+	if sr.fetched == 0 || sr.accepted {
+		return false
+	}
+	if sr.liveFrom == 0 {
+		return true
+	}
+	_, _, ok := sr.gap()
+	return ok
+}
+
+// gap returns the buckets [from, to) missing just before the first live
+// candle: the REST API was behind the stream when the warm-up was fetched.
+// It is no gap if the first of them closed more than maxAPILag before the
+// fetch (no trades then, or the market was closed), or if the API already
+// has the first live bucket: the API makes no candle for a minute with no
+// trades, so what it still lacks before that bucket was quiet, not late.
+func (sr *series) gap() (from, to int64, ok bool) {
+	if sr.liveFrom == 0 || sr.fetched == 0 || sr.apiEnd >= sr.liveFrom {
+		return 0, 0, false
+	}
+	i, _ := slices.BinarySearchFunc(sr.closed, sr.liveFrom, func(c candle, t int64) int {
+		return cmp.Compare(c.start, t)
+	})
+	if i == 0 {
+		return 0, 0, false // nothing before it
+	}
+	d := int64(sr.d)
+	from = sr.closed[i-1].start + d
+	if from >= sr.liveFrom || from+d < sr.fetched-int64(maxAPILag) {
+		return 0, 0, false
+	}
+	return from, sr.liveFrom, true
 }
 
 // ensure adds an indicator instance for spec, replaying the history so it

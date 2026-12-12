@@ -15,12 +15,23 @@ import (
 // liveHistory is n closed candles of length d that end before the current
 // one, with closes 1 to n.
 func liveHistory(n int, d time.Duration) []market.Candle {
+	awayFromEdge(d)
 	end := time.Now().UTC().Truncate(d)
 	out := make([]market.Candle, n)
 	for i := range out {
 		out[i] = market.Candle{Start: end.Add(-time.Duration(n-i) * d), Close: float64(1 + i)}
 	}
 	return out
+}
+
+// awayFromEdge waits until the current candle of length d has more than 5 s
+// left. A test that reads the history and then ticks at the wall clock would
+// otherwise straddle two candles: a gap before the first live candle.
+func awayFromEdge(d time.Duration) {
+	now := time.Now()
+	if left := now.Truncate(d).Add(d).Sub(now); left < 5*time.Second {
+		time.Sleep(left + 10*time.Millisecond)
+	}
 }
 
 func smaRule(symbol, interval string, period int) string {

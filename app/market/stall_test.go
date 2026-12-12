@@ -1,0 +1,117 @@
+package market
+
+import (
+	"log/slog"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// slowEngine is an onTick that, once armed, holds the next call for hold, as
+// the engine does while its queue is full: the stream's reader waits in it.
+type slowEngine struct {
+	hold    time.Duration
+	armed   atomic.Bool
+	blocked chan struct{} // closed when the held call starts
+}
+
+func newSlowEngine(hold time.Duration) *slowEngine {
+	return &slowEngine{hold: hold, blocked: make(chan struct{})}
+}
+
+func (e *slowEngine) onTick(string, float64, time.Time, time.Time) {
+	if e.armed.CompareAndSwap(true, false) {
+		close(e.blocked)
+		time.Sleep(e.hold)
+	}
+}
+
+// holdNext makes the next tick wait, and returns once the reader is in it.
+func (e *slowEngine) holdNext(t *testing.T) {
+	t.Helper()
+	e.armed.Store(true)
+	select {
+	case <-e.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no tick came to hold")
+	}
+}
+
+// The engine makes the stream's reader wait while its queue is full, as in a
+// mass delete. Replies sit unread meanwhile, which is not Twelve Data's
+// silence: the wait for a subscribe's reply does not count that time.
+func TestStreamReplyWaitSkipsTheEnginesHold(t *testing.T) {
+	fake := &subscribeServer{
+		reply:  func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} },
+		beat:   answerHeartbeats,
+		prices: keepSending("A"),
+	}
+	srv := httptest.NewServer(fake)
+	eng := newSlowEngine(time.Second)
+	var st statusLog
+	var logs logBuffer
+	s := NewStream(wsURL(srv), "KEY", eng.onTick, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.replyTimeout, s.unansweredWait = 10*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	eng.holdNext(t)
+	s.Subscribe("B") // answered at once, but read only after the hold
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	if l := fake.life(); len(l) != 1 || !l[0].closed.IsZero() {
+		t.Fatalf("connections %+v, want the first one still open: the reader waited on the engine, Twelve Data did not stall\nlog = %s", l, logs.String())
+	}
+}
+
+// Heartbeat replies sit unread too while the reader waits on the engine: the
+// heartbeat check does not count that time either.
+func TestStreamHeartbeatCheckSkipsTheEnginesHold(t *testing.T) {
+	fake := &subscribeServer{
+		reply:  func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} },
+		beat:   answerHeartbeats,
+		prices: keepSending("A"),
+	}
+	srv := httptest.NewServer(fake)
+	eng := newSlowEngine(time.Second)
+	var st statusLog
+	var logs logBuffer
+	s := NewStream(wsURL(srv), "KEY", eng.onTick, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.heartbeat, s.heartbeatTimeout, s.unansweredWait = 20*time.Millisecond, 300*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	eng.holdNext(t)
+	time.Sleep(1300 * time.Millisecond) // the hold, then time for the check to run
+	if l := fake.life(); len(l) != 1 || !l[0].closed.IsZero() {
+		t.Fatalf("connections %+v, want the first one still open: the reader waited on the engine, Twelve Data did not stall\nlog = %s", l, logs.String())
+	}
+}
+
+// Twelve Data reads a client's events in order, and an unsubscribe can take a
+// while, so the reply to a heartbeat probe can come late, behind them. Each
+// unsubscribe-status shows the connection is alive.
+func TestStreamTakesAnUnsubscribeReplyAsLife(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} },
+		unsub: func(_ int, symbols string) []string {
+			time.Sleep(150 * time.Millisecond) // the server reads nothing else meanwhile
+			return []string{`{"event":"unsubscribe-status","status":"ok","success":[{"symbol":"` + symbols + `"}],"fails":[]}`}
+		},
+		beat: answerHeartbeats,
+	}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	var logs logBuffer
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.replyTimeout, s.chunk, s.unansweredWait = 10*time.Millisecond, 200*time.Millisecond, 1, 50*time.Millisecond
+	s.Subscribe("A", "X1", "X2", "X3", "X4")
+	startStream(t, srv, s)
+	waitFor(t, "X4 taken", func() bool { return st.is("X4", true) })
+	s.Unsubscribe("X1", "X2", "X3", "X4")
+	s.Subscribe("B") // Twelve Data reads it after the 4 unsubscribes: about 600 ms later
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	if l := fake.life(); len(l) != 1 || !l[0].closed.IsZero() {
+		t.Fatalf("connections %+v, want the first one still open: unsubscribe replies kept coming, so it was alive\nlog = %s", l, logs.String())
+	}
+}

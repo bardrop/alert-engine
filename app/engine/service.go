@@ -28,6 +28,14 @@ const (
 	maxWarmRetry   = 10 * time.Minute
 	maxWarmTries   = 8           // about 35 min of tries, as the wait doubles from 30 s up to maxWarmRetry
 	evalIdle       = time.Minute // an EVAL: symbol with no rule and no tick this long is dropped
+
+	// The REST API can be minutes behind the stream, so a warm-up can end
+	// minutes before the first live candle. It is asked again up to
+	// maxRefills times (30 s, 1, 2, 4 min: about 7.5 min). A gap that began
+	// more than maxAPILag before the fetch is no late API: the symbol had no
+	// trades, or the market was closed.
+	maxRefills = 4
+	maxAPILag  = 10 * time.Minute
 )
 
 // History gives closed candles to warm up live symbols' indicators:
@@ -49,6 +57,7 @@ type Engine struct {
 	warmCancel context.CancelFunc
 	warmSlots  chan struct{} // bounds concurrent warm-up fetches
 	warmRetry  time.Duration // the first wait before a failed warm-up is tried again; it doubles up to maxWarmRetry
+	refillWait time.Duration // the first wait before a warm-up with a hole is asked again; it doubles each time
 
 	// The last committed price of each symbol, for readers outside the loop.
 	pricesMu sync.RWMutex
@@ -91,6 +100,7 @@ func New(conn *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 		warmCancel: warmCancel,
 		warmSlots:  make(chan struct{}, warmUpsAtATime),
 		warmRetry:  30 * time.Second,
+		refillWait: 30 * time.Second,
 		prices:     map[string]quote{},
 		symbols:    map[string]*symbol{},
 		slots:      map[string][]*slot{},
@@ -168,6 +178,13 @@ func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
 	statesMS := took()
 	for i := range rules {
 		e.addRule(&rules[i], states)
+	}
+	for _, s := range e.symbols { // what was ready before the restart stays ready
+		for _, sr := range s.series {
+			for _, in := range sr.inds {
+				sr.full(in)
+			}
+		}
 	}
 	e.warmLive(names)
 	rulesMS := took()
@@ -388,6 +405,9 @@ type (
 		symbol, interval string
 		n                int // candles asked
 		candles          []candle
+		at               time.Time // when they were fetched
+		refill           bool      // asked again for a gap
+		failed           bool      // that refill got no candles
 	}
 )
 
@@ -508,22 +528,62 @@ func (e *Engine) prune(s *symbol, b *batch) {
 // candle closed: each rule on the symbol judges its next cross from the new
 // values (Rebase), so a warm-up never fires a cross by itself. It is dropped
 // if no rule reads the series any more, or if a warm-up for more candles
-// came first.
+// came first. Then the series is checked for a gap before its first live
+// candle.
 func (w warmUp) apply(e *Engine, b *batch) {
 	s := e.symbols[w.symbol]
-	if s == nil || s.series[w.interval] == nil || w.n < s.series[w.interval].warmed {
+	if s == nil || s.series[w.interval] == nil {
 		return
 	}
 	sr := s.series[w.interval]
-	sr.warmed = w.n
-	sr.warm(w.candles)
-	b.touchSymbol(s)
-	env := streamEnv{s}
-	for _, sl := range s.slots {
-		sl.rule.Parsed.Rebase(env, &sl.st)
-		b.touchSlot(sl)
+	if w.refill {
+		sr.refilling = false
 	}
-	e.log.Info("warmed up", "symbol", w.symbol, "interval", w.interval, "candles", len(w.candles))
+	if !w.failed && w.n >= sr.warmed {
+		sr.warmed = w.n
+		sr.fetched = w.at.UnixNano()
+		if len(w.candles) > 0 {
+			sr.apiEnd = w.candles[len(w.candles)-1].start
+		}
+		sr.warm(w.candles)
+		b.touchSymbol(s)
+		env := streamEnv{s}
+		for _, sl := range s.slots {
+			sl.rule.Parsed.Rebase(env, &sl.st)
+			b.touchSlot(sl)
+		}
+		e.log.Info("warmed up", "symbol", w.symbol, "interval", w.interval, "candles", len(w.candles))
+	}
+	e.checkGap(s, sr)
+}
+
+// checkGap asks for the warm-up again when the series has a gap before its
+// first live candle: after refillWait, then twice as long each time, up to
+// maxRefills times. A gap still there after that is read across, and the
+// rules on the symbol say so.
+func (e *Engine) checkGap(s *symbol, sr *series) {
+	from, to, ok := sr.gap()
+	switch {
+	case !ok:
+		sr.refills, sr.accepted = 0, false
+	case sr.refilling:
+	case sr.accepted || sr.refills == maxRefills:
+		first := time.Unix(0, from).UTC().Format(time.DateTime)
+		last := time.Unix(0, to-int64(sr.d)).UTC().Format(time.DateTime)
+		if !sr.accepted {
+			sr.accepted = true
+			e.log.Warn("warm-up gap stayed; indicators read across it", "symbol", s.name, "interval", sr.interval,
+				"first", first, "last", last)
+		}
+		e.problems.Set(s.name, historyTopic(sr.interval), fmt.Sprintf(
+			"the %s history has a hole: no candles from %s to %s UTC, though the price feed was live after it; Twelve Data still had none after %d more tries, so indicators read across it until it leaves their window",
+			sr.interval, first, last, maxRefills))
+	default:
+		wait := e.refillWait << sr.refills
+		sr.refills++
+		sr.refilling = true
+		e.refill(s.name, sr.interval, sr.keep, wait)
+	}
 }
 
 func (req *evalTicks) apply(e *Engine, b *batch) {
@@ -587,6 +647,10 @@ func (e *Engine) tick(t Tick, b *batch) {
 	for _, sr := range s.series {
 		// A candle that closes feeds the indicators before rules run.
 		corrected = sr.add(m, t.Price) || corrected
+		if !s.eval && !late && sr.liveFrom == 0 { // the first live candle shows where the warm-up ends
+			sr.liveFrom = m.Truncate(sr.d).UnixNano()
+			e.checkGap(s, sr)
+		}
 	}
 	b.touchSymbol(s)
 	if !late {
@@ -695,17 +759,34 @@ func (e *Engine) requestWarmUp(symbol, interval string, n int) {
 		return
 	}
 	e.warming[key] = n
-	sc, ok := e.warmScopes[key]
-	if !ok {
-		sc.ctx, sc.cancel = context.WithCancel(e.warmCtx)
-		e.warmScopes[key] = sc
-	}
-	go e.warmUp(sc.ctx, symbol, interval, n)
+	go e.warmUp(e.scope(key), symbol, interval, n, false)
+}
+
+// refill asks for the warm-up of a series with a gap again, after wait.
+func (e *Engine) refill(symbol, interval string, n int, wait time.Duration) {
+	ctx := e.scope(symbol + " " + interval)
+	go func() {
+		select {
+		case <-time.After(wait):
+			e.warmUp(ctx, symbol, interval, n, true)
+		case <-ctx.Done():
+		}
+	}()
 }
 
 type warmScope struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+// scope returns the context of a series' warm-ups, making it first.
+func (e *Engine) scope(key string) context.Context {
+	sc, ok := e.warmScopes[key]
+	if !ok {
+		sc.ctx, sc.cancel = context.WithCancel(e.warmCtx)
+		e.warmScopes[key] = sc
+	}
+	return sc.ctx
 }
 
 // forgetWarmUps stops the warm-ups of a series that goes: one still waiting
@@ -722,16 +803,21 @@ func (e *Engine) forgetWarmUps(key string) {
 // if the API refuses the request (such as an unknown symbol), as asking again
 // gets the same answer, and after maxWarmTries, so a broken pair spends a
 // bounded number of credits. It stops at once when ctx ends: the series went.
-func (e *Engine) warmUp(ctx context.Context, symbol, interval string, n int) {
+// refill marks a warm-up asked again for a gap.
+func (e *Engine) warmUp(ctx context.Context, symbol, interval string, n int, refill bool) {
 	wait := e.warmRetry
 	for try := 1; ; try++ {
 		candles, err := e.fetchCandles(ctx, symbol, interval, n)
 		switch {
 		case err == nil:
 			e.problems.Clear(symbol, historyTopic(interval))
-			_ = e.send(ctx, warmUp{symbol: symbol, interval: interval, n: n, candles: candles})
+			_ = e.send(ctx, warmUp{symbol: symbol, interval: interval, n: n, candles: candles, at: e.now(), refill: refill})
 			return
 		case ctx.Err() != nil:
+			return
+		case refill: // the gap check asks again on its own schedule, or gives up
+			e.log.Warn("warm-up refill failed", "symbol", symbol, "interval", interval, "err", err)
+			_ = e.send(ctx, warmUp{symbol: symbol, interval: interval, refill: true, failed: true})
 			return
 		case market.Rejected(err), try == maxWarmTries:
 			e.log.Warn("warm-up gave up; indicators will warm from live candles", "symbol", symbol, "interval", interval, "tries", try, "err", err)

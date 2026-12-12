@@ -231,6 +231,39 @@ type outcome struct {
 // errUnanswered means Twelve Data stopped answering a connection's events.
 var errUnanswered = errors.New("twelve data stopped answering")
 
+// handOver adds up the time a connection's reader spends handing prices to
+// onTick. That can wait: the engine's queue blocks while it is full, as in a
+// mass delete. Replies sit unread meanwhile, so that time is not Twelve
+// Data's silence, and the reply and heartbeat checks leave it out.
+type handOver struct {
+	mu    sync.Mutex
+	total time.Duration
+	since time.Time // when the hand-over going on began; zero: none
+}
+
+func (h *handOver) start() {
+	h.mu.Lock()
+	h.since = time.Now()
+	h.mu.Unlock()
+}
+
+func (h *handOver) end() {
+	h.mu.Lock()
+	h.total += time.Since(h.since)
+	h.since = time.Time{}
+	h.mu.Unlock()
+}
+
+// spent is the time spent handing over so far, the one going on included.
+func (h *handOver) spent() time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.since.IsZero() {
+		return h.total
+	}
+	return h.total + time.Since(h.since)
+}
+
 // session runs one connection. A new connection subscribes every symbol in
 // use (see order). It sends one event at a time, at least eventGap apart,
 // each naming at most chunk symbols: first unsubscribes of the symbols no
@@ -273,7 +306,13 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 	beat := make(chan struct{}, 1)       // a heartbeat reply came
 	full := make(chan struct{}, 1)       // Twelve Data refused a symbol because the key is full
 	readErr := make(chan error, 1)
-	go func() { readErr <- s.read(ctx, conn, &got, subscribed, beat, full) }()
+	hand := &handOver{}
+	go func() { readErr <- s.read(ctx, conn, &got, hand, subscribed, beat, full) }()
+	// quiet is the time since t, spent then being what hand had spent, that
+	// the reader was free to read: Twelve Data's silence, not the engine's.
+	quiet := func(t time.Time, spentThen time.Duration) time.Duration {
+		return time.Since(t) - (hand.spent() - spentThen)
+	}
 
 	// A sweep beside the live connection dials off the loop.
 	healCtx, stopHeal := context.WithCancel(ctx)
@@ -290,11 +329,12 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 	}()
 	dialing := false
 
-	var inFlight []string   // the subscribe waiting for its reply
-	var asked time.Time     // when it went out
-	var probed time.Time    // when the last heartbeat probe for it went out; zero: none yet
-	var trial bool          // inFlight is the first chunk the timer asks again
-	var lastEvent time.Time // when the last subscribe or unsubscribe went out
+	var inFlight []string                     // the subscribe waiting for its reply
+	var asked time.Time                       // when it went out
+	var probed time.Time                      // when the last heartbeat probe for it went out; zero: none yet
+	var askedSpent, probedSpent time.Duration // what hand had spent then
+	var trial bool                            // inFlight is the first chunk the timer asks again
+	var lastEvent time.Time                   // when the last subscribe or unsubscribe went out
 	replyTimer := time.NewTimer(s.replyTimeout)
 	replyTimer.Stop()
 	defer replyTimer.Stop()
@@ -343,6 +383,7 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 				return err
 			}
 			inFlight, asked, probed = add, lastEvent, time.Time{}
+			askedSpent = hand.spent()
 			replyTimer.Reset(s.replyTimeout)
 		}
 		return nil
@@ -362,7 +403,8 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 
 	heartbeat := time.NewTicker(s.heartbeat)
 	defer heartbeat.Stop()
-	lastBeat := time.Now() // the last heartbeat reply, or the connect
+	lastBeat := time.Now()      // the last heartbeat or unsubscribe reply, or the connect
+	var beatSpent time.Duration // what hand had spent then
 	for {
 		select {
 		case <-ctx.Done():
@@ -434,28 +476,40 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 			}
 		case <-beat:
 			out.answered = true
-			lastBeat = time.Now()
+			lastBeat, beatSpent = time.Now(), hand.spent()
 		case <-heartbeat.C:
-			if time.Since(lastBeat) >= s.heartbeatTimeout {
+			if quiet(lastBeat, beatSpent) >= s.heartbeatTimeout {
 				return out, fmt.Errorf("%w: no heartbeat reply for %s", errUnanswered, s.heartbeatTimeout)
 			}
 			if err := s.send(ctx, conn, heartbeatMessage); err != nil {
 				return out, err
 			}
 		case <-replyTimer.C:
+			// Time the reader spent waiting on the engine does not count:
+			// replies sat unread meanwhile.
+			start, spentThen := asked, askedSpent
+			if !probed.IsZero() {
+				start, spentThen = probed, probedSpent
+			}
+			leftProbe := s.replyTimeout - quiet(start, spentThen)
+			leftMax := s.maxReplyWait - quiet(asked, askedSpent)
+			if left := min(leftProbe, leftMax); left > 0 {
+				replyTimer.Reset(left)
+				continue
+			}
 			switch {
-			case !probed.IsZero() && lastBeat.Before(probed):
+			case leftProbe <= 0 && !probed.IsZero() && lastBeat.Before(probed):
 				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, and none to a heartbeat sent then",
 					errUnanswered, describe(inFlight), s.replyTimeout)
-			case time.Since(asked) >= s.maxReplyWait:
+			case leftMax <= 0:
 				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, though heartbeats are answered",
 					errUnanswered, describe(inFlight), s.maxReplyWait)
 			}
-			probed = time.Now()
+			probed, probedSpent = time.Now(), hand.spent()
 			if err := s.send(ctx, conn, heartbeatMessage); err != nil {
 				return out, err
 			}
-			replyTimer.Reset(min(s.replyTimeout, s.maxReplyWait-time.Since(asked)))
+			replyTimer.Reset(min(s.replyTimeout, leftMax))
 		}
 	}
 }
@@ -624,8 +678,10 @@ func keyFull(message string) bool { return strings.Contains(message, "no credits
 // readTimeout (a silent connection is a dead one; heartbeats keep a live one
 // talking). It records what each subscribe-status took and refused, then
 // signals subscribed, and full if a refusal was for a full key; it signals
-// beat on each heartbeat reply.
-func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool, subscribed, beat, full chan<- struct{}) error {
+// beat on each heartbeat or unsubscribe reply: either shows the connection
+// is alive. The time it spends handing prices to onTick goes on hand.
+func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool, hand *handOver,
+	subscribed, beat, full chan<- struct{}) error {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, s.readTimeout)
 		_, data, err := conn.Read(rctx)
@@ -647,7 +703,9 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 		case "price":
 			if m.Symbol != "" && m.Timestamp > 0 {
 				s.log.Debug("tick", "symbol", m.Symbol, "price", m.Price)
+				hand.start()
 				s.onTick(m.Symbol, m.Price, tickMinute(m.Timestamp, received), received.UTC())
+				hand.end()
 			}
 		case "subscribe-status":
 			var took, fails []string
@@ -677,7 +735,7 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 				signal(full)
 			}
 			signal(subscribed)
-		case "heartbeat":
+		case "heartbeat", "unsubscribe-status":
 			signal(beat)
 		}
 	}
