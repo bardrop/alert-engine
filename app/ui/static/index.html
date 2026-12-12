@@ -194,6 +194,10 @@ select:disabled { color: var(--muted); cursor: default; }
 .row-meta { grid-area: meta; justify-self: end; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .row-meta.link { color: var(--blue); font-weight: 500; }
 .row-err { grid-column: 1 / -1; margin-top: 8px; color: var(--error); font-weight: 500; }
+.probs { grid-column: 1 / -1; margin-top: 8px; padding: 6px 12px; border-left: 3px solid var(--error); background: var(--panel); border-radius: 0 8px 8px 0; }
+.probs li { overflow-wrap: anywhere; }
+.probs b { font-weight: 600; color: var(--error); }
+.bt .probs { margin: 8px 0 0; background: var(--bg); }
 .bt { grid-column: 1 / -1; margin-top: 12px; padding: 12px 16px; background: var(--panel); border-radius: 12px; }
 .bt .muted { color: var(--muted); }
 .bt-err { color: var(--error); font-weight: 500; overflow-wrap: anywhere; }
@@ -1262,6 +1266,7 @@ function onCreated(r) {
   go('alerts');
   toast('Alert created');
   pollSoon();
+  setTimeout(() => loadRules(true), 3000); // the feed answers a new symbol within seconds
 }
 
 /* the side panel */
@@ -1356,9 +1361,12 @@ function setRules(list) {
   const first = !rulesLoaded;
   list.forEach(remember);
   const same = !first && list.length === rules.length && list.every((r, i) => r.rule_id === rules[i].rule_id);
+  const probs = r => JSON.stringify(r.problems || []);
+  const changed = same ? list.filter((r, i) => probs(r) !== probs(rules[i])).map(r => r.rule_id) : [];
   rules = list;
   rulesLoaded = true;
   if (!same) renderRules();
+  else changed.forEach(id => rerenderRule(id));
   if (first) renderFeed(); else refreshFeedNames();
 }
 function upsertRule(r) {
@@ -1453,8 +1461,16 @@ function rowEl(r) {
     h('p', { class: 'row-cond' }, ...rowSentence(r.condition)),
     h('p', { class: 'row-name' }, r.name),
     h('div', { class: 'row-foot' }, firedMeta(r.rule_id), h('div', { class: 'row-actions' }, ...actions)),
+    problemsEl(r.problems, `Why ${r.name} may not fire`),
     ui.error && h('p', { class: 'row-err', role: 'alert' }, ui.error),
     ui.bt && btEl(r, ui.bt));
+}
+// problemsEl lists what keeps a rule from working on its symbols, as the
+// server tells it; null when nothing does.
+function problemsEl(list, label) {
+  if (!Array.isArray(list) || !list.length) return null;
+  return h('ul', { class: 'probs', 'aria-label': label },
+    list.map(p => h('li', {}, h('b', {}, `${p.symbol}:`), ' ', p.reason)));
 }
 function valuesText(values) {
   return Object.entries(values || {}).map(([k, v]) => `${valueLabel(k)} ${fmtNum(v)}`).join(', ');
@@ -1480,6 +1496,8 @@ function btEl(r, bt) {
           h('td', { class: 'sym-cell' }, x.symbol),
           h('td', {}, valuesText(x.values))))))));
   }
+  const probs = bt.state === 'done' && problemsEl(bt.problems, 'Data the backtest did not have');
+  if (probs) box.append(probs);
   return box;
 }
 async function loadRules(quiet) {
@@ -1504,7 +1522,9 @@ async function runBacktest(r) {
   try {
     const res = await fetch(`/users/${enc(user)}/rules/${enc(id)}/backtest?days=30`, { cache: 'no-store' });
     const j = await readJSON(res);
-    bt = res.ok ? { state: 'done', hits: Array.isArray(j && j.alerts) ? j.alerts : [] } : { state: 'error', error: reasonOf(j, res) };
+    bt = res.ok
+      ? { state: 'done', hits: Array.isArray(j && j.alerts) ? j.alerts : [], problems: Array.isArray(j && j.problems) ? j.problems : [] }
+      : { state: 'error', error: reasonOf(j, res) };
   } catch {
     bt = { state: 'error', error: "Can't reach the server. Try again." };
   }
