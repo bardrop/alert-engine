@@ -107,7 +107,7 @@ func TestBacktestPublicCases(t *testing.T) {
 	for _, c := range append(cases.Daily, cases.Fundamentals...) {
 		t.Run(c.ID, func(t *testing.T) {
 			r := mustRule(t, c.Rule)
-			hits, err := svc.Backtest(context.Background(), r, c.Days)
+			hits, _, err := svc.Backtest(context.Background(), r, c.Days)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -130,7 +130,7 @@ func TestBacktestPublicCases(t *testing.T) {
 func TestBacktestRejectsIntraday(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"rsi","interval":"5min"}},"op":"lt","right":{"value":30}}}`))
-	_, err := svc.Backtest(context.Background(), r, 30)
+	_, _, err := svc.Backtest(context.Background(), r, 30)
 	var verr *ValidationError
 	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "interval 5min is intraday") {
 		t.Fatalf("err = %v, want a ValidationError about the intraday interval", err)
@@ -142,7 +142,7 @@ func TestBacktestRejectsIntraday(t *testing.T) {
 func TestBacktestRejectsEvalSymbols(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL","EVAL:A"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":0}}}`))
-	_, err := svc.Backtest(context.Background(), r, 30)
+	_, _, err := svc.Backtest(context.Background(), r, 30)
 	var verr *ValidationError
 	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "EVAL:A") {
 		t.Fatalf("err = %v, want a ValidationError naming EVAL:A", err)
@@ -152,7 +152,7 @@ func TestBacktestRejectsEvalSymbols(t *testing.T) {
 func TestBacktestRejectsNews(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"news":{}}}`))
-	_, err := svc.Backtest(context.Background(), r, 30)
+	_, _, err := svc.Backtest(context.Background(), r, 30)
 	var verr *ValidationError
 	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "news rule") {
 		t.Fatalf("err = %v, want a ValidationError about news rules", err)
@@ -165,7 +165,7 @@ func TestBacktestReportsARefusedIndicator(t *testing.T) {
 	refusal := &market.APIError{Code: 400, Message: "invalid indicator"}
 	svc := NewService(&failingSource{Source: loadFixture(t), name: "willr", err: refusal})
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"willr","interval":"1day"}},"op":"gt","right":{"value":0}}}`))
-	_, err := svc.Backtest(context.Background(), r, 30)
+	_, _, err := svc.Backtest(context.Background(), r, 30)
 	if apiErr, ok := errors.AsType[*market.APIError](err); !ok || apiErr.Code != 400 {
 		t.Fatalf("err = %v, want the API's 400", err)
 	}
@@ -176,7 +176,7 @@ func TestBacktestReportsARefusedIndicator(t *testing.T) {
 func TestBacktestReadsTheFirstLine(t *testing.T) {
 	svc := NewService(stochSource{loadFixture(t)})
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"stoch","interval":"1day"}},"op":"gt","right":{"value":50}}}`))
-	hits, err := svc.Backtest(context.Background(), r, 30)
+	hits, _, err := svc.Backtest(context.Background(), r, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func (s stochSource) Indicator(ctx context.Context, symbol, name, interval strin
 func TestBacktestHitValues(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`))
-	hits, err := svc.Backtest(context.Background(), r, 30)
+	hits, _, err := svc.Backtest(context.Background(), r, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestBacktestCreditCap(t *testing.T) {
 	}
 	r := mustRule(t, []byte(`{"name":"x","symbols":[`+strings.Join(symbols, ",")+`],"condition":
 		{"left":{"price":{}},"op":"lt","right":{"indicator":{"name":"sma","interval":"1day","time_period":20}}}}`))
-	_, err := svc.Backtest(context.Background(), r, 30)
+	_, _, err := svc.Backtest(context.Background(), r, 30)
 	var verr *ValidationError
 	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "needs 120 API credits") {
 		t.Fatalf("err = %v, want a ValidationError about 120 credits", err)

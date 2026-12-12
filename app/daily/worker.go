@@ -55,6 +55,8 @@ type Worker struct {
 	// symbols is touched only by Run, and during a pass each entry only by
 	// the goroutine checking its symbol.
 	symbols map[string]*symbolData
+
+	problems rule.ProblemSet // what keeps daily rules from working, for GET /rules
 }
 
 // symbolData is what the worker holds for one symbol.
@@ -149,6 +151,7 @@ func (w *Worker) pass(ctx context.Context) {
 	for symbol := range w.symbols {
 		if _, ok := bySymbol[symbol]; !ok {
 			delete(w.symbols, symbol) // no rule reads it any more
+			w.problems.Replace(symbol, nil)
 		}
 	}
 	var g errgroup.Group
@@ -194,15 +197,18 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 		}
 		d, err := w.svc.load(ctx, symbol, catchUp+1, specs, fields)
 		if err != nil {
-			e.wait = now.Add(retryAfter(err))
+			wait := retryAfter(err)
+			e.wait = now.Add(wait)
 			if ctx.Err() == nil {
 				w.log.Warn("daily data", "symbol", symbol, "error", err)
+				w.problems.Set(symbol, dataTopic, dataReason(err, wait))
 			}
 			return
 		}
 		for _, err := range d.rejected {
 			w.log.Warn("daily indicator refused: its rules see no data", "symbol", symbol, "error", err)
 		}
+		w.problems.Replace(symbol, d.problems)
 		e.data, e.fetched, e.due = d, now, nextClose(d, now)
 	}
 	detected := w.now() // after the data arrived, which can take a while

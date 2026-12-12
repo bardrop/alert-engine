@@ -59,7 +59,7 @@ func (c *Controller) backtest(ctx *gin.Context) {
 		web.Internal(ctx, err)
 		return
 	}
-	hits, err := c.svc.Backtest(ctx.Request.Context(), r, days)
+	hits, problems, err := c.svc.Backtest(ctx.Request.Context(), r, days)
 	var verr *ValidationError
 	switch {
 	case errors.As(err, &verr):
@@ -77,5 +77,8 @@ func (c *Controller) backtest(ctx *gin.Context) {
 	for i, h := range hits {
 		out[i] = hitJSON{Symbol: h.Symbol, TriggeredAt: h.Date, Values: h.Values}
 	}
-	ctx.JSON(http.StatusOK, gin.H{"alerts": out})
+	if problems == nil {
+		problems = []rule.Problem{} // [] rather than null: the list is always there
+	}
+	ctx.JSON(http.StatusOK, gin.H{"alerts": out, "problems": problems})
 }

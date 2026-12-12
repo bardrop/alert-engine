@@ -5,6 +5,7 @@ package daily
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,31 +55,34 @@ func NewService(src Source) *Service { return &Service{src: src} }
 // Backtest replays the rule over each symbol's last days closed daily
 // candles. The day before the window only sets the starting state (a cross
 // needs a previous day; a condition already true does not fire on day 1).
-func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, error) {
+// The problems say what data the API has not got for a symbol, such as the
+// earnings of an ETF: comparisons on it were false.
+func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, []rule.Problem, error) {
 	if r.Kind == condition.News {
-		return nil, &ValidationError{"a news rule fires on press releases, not on daily candles, so it has no backtest; backtest a rule on price, indicators or fields"}
+		return nil, nil, &ValidationError{"a news rule fires on press releases, not on daily candles, so it has no backtest; backtest a rule on price, indicators or fields"}
 	}
 	for _, symbol := range r.Symbols {
 		if strings.HasPrefix(symbol, engine.EvalPrefix) {
-			return nil, &ValidationError{fmt.Sprintf(
+			return nil, nil, &ValidationError{fmt.Sprintf(
 				"%s has no price history: %s symbols get ticks only from POST /eval/ticks; backtest a rule on real symbols",
 				symbol, engine.EvalPrefix)}
 		}
 	}
 	for _, spec := range r.Parsed.Indicators {
 		if spec.Interval != condition.DailyInterval {
-			return nil, &ValidationError{fmt.Sprintf(
+			return nil, nil, &ValidationError{fmt.Sprintf(
 				"backtest needs daily data: interval %s is intraday; use interval %q in the rule's indicators",
 				spec.Interval, condition.DailyInterval)}
 		}
 	}
 	cost := len(r.Symbols) * (1 + len(r.Parsed.Indicators) + len(byEndpoint(r.Parsed.Fields)))
 	if cost > maxBacktestCredits {
-		return nil, &ValidationError{fmt.Sprintf(
+		return nil, nil, &ValidationError{fmt.Sprintf(
 			"this backtest needs %d API credits (symbols × (1 + indicators + fundamentals endpoints)); the limit is %d per request; split the rule into rules with fewer symbols",
 			cost, maxBacktestCredits)}
 	}
-	perSymbol := make([][]Hit, len(r.Symbols))
+	hits := make([][]Hit, len(r.Symbols))
+	problems := make([][]rule.Problem, len(r.Symbols))
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(symbolFetches)
 	for i, symbol := range r.Symbols {
@@ -90,14 +94,17 @@ func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, e
 			if len(data.rejected) > 0 {
 				return data.rejected[0] // the rule's own indicator is bad: say so
 			}
-			perSymbol[i] = replay(r.Parsed, symbol, data)
+			hits[i] = replay(r.Parsed, symbol, data)
+			for _, topic := range slices.Sorted(maps.Keys(data.problems)) {
+				problems[i] = append(problems[i], rule.Problem{Symbol: symbol, Reason: data.problems[topic]})
+			}
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return slices.Concat(perSymbol...), nil
+	return slices.Concat(hits...), slices.Concat(problems...), nil
 }
 
 // replay runs the condition over every candle; the first one only sets the
@@ -130,6 +137,7 @@ type series struct {
 	indicators map[string]map[string]float64 // spec key → date → value; nil = the API refused the spec
 	docs       map[string]any                // fundamentals endpoint → response; nil = no data for this symbol
 	rejected   []error                       // the indicators the API refused
+	problems   map[string]string             // problem topic → reason: what the API refused
 }
 
 // dayEnv is the condition.Env of one candle of a series.
@@ -152,19 +160,26 @@ func (e dayEnv) Field(path string) (float64, bool) {
 
 // load fetches symbol's last n closed daily candles, the indicators and the
 // fundamentals endpoints of fields: one call each, however many rules read them.
-// An indicator the API refuses (a bad name or params) has no values, so only
-// the rules that read it see no data.
+// An indicator or endpoint the API refuses has no values, so only the rules
+// that read it see no data, and its problem says why.
 func (s *Service) load(ctx context.Context, symbol string, n int, specs []condition.IndicatorSpec, fields []string) (*series, error) {
 	candles, err := s.src.TimeSeries(ctx, symbol, condition.DailyInterval, n)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", symbol, err)
 	}
-	d := &series{candles: candles, indicators: map[string]map[string]float64{}, docs: map[string]any{}}
+	d := &series{
+		candles:    candles,
+		indicators: map[string]map[string]float64{},
+		docs:       map[string]any{},
+		problems:   map[string]string{},
+	}
 	for _, spec := range specs {
 		points, err := s.src.Indicator(ctx, symbol, spec.Name, spec.Interval, spec.Params, n)
 		if market.Rejected(err) {
 			d.indicators[spec.Key()] = nil // held, so it is not asked for again on every pass
 			d.rejected = append(d.rejected, fmt.Errorf("%s %s: %w", symbol, spec.Name, err))
+			d.problems[indicatorTopic(spec)] = fmt.Sprintf(
+				"Twelve Data refused %s for this symbol: %v; comparisons on it are false", spec.Label(), err)
 			continue
 		}
 		if err != nil {
@@ -183,6 +198,8 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 		switch {
 		case market.Rejected(err):
 			doc = nil // no such data for this symbol (an ETF has no earnings): its fields are missing
+			d.problems[fundamentalsTopic(endpoint)] = fmt.Sprintf(
+				"Twelve Data has no %s data for this symbol: %v; comparisons on its fields are false", endpoint, err)
 		case err != nil:
 			return nil, fmt.Errorf("%s %s: %w", symbol, endpoint, err)
 		}

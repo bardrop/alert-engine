@@ -91,6 +91,33 @@ func TestBacktestRefusalIs400(t *testing.T) {
 	}
 }
 
+// Fundamentals the API has not got for a symbol read as missing, so the
+// backtest finds fewer days; its "problems" say why, instead of nothing.
+func TestBacktestShowsRefusedFundamentals(t *testing.T) {
+	plan := &market.APIError{Code: 404, Message: "earnings not found for this symbol"}
+	create, get := backtestAPI(t, &failingSource{Source: loadFixture(t), name: "earnings", err: plan})
+	id := create(`{"name":"e","symbols":["AAPL"],"condition":{"left":{"field":"earnings.earnings.0.surprise_prc"},"op":"gt","right":{"value":0}}}`)
+	code, out := get("/users/u1/rules/" + id + "/backtest")
+	if code != 200 {
+		t.Fatalf("backtest = %d %v, want 200", code, out)
+	}
+	ps, _ := out["problems"].([]any)
+	if len(ps) != 1 {
+		t.Fatalf("problems = %v, want one", out["problems"])
+	}
+	p := ps[0].(map[string]any)
+	if reason, _ := p["reason"].(string); p["symbol"] != "AAPL" ||
+		!strings.Contains(reason, "earnings") || !strings.Contains(reason, "not found for this symbol") {
+		t.Fatalf("problem = %v, want AAPL, naming earnings and quoting the API", p)
+	}
+
+	price := create(`{"name":"p","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}}`)
+	code, out = get("/users/u1/rules/" + price + "/backtest")
+	if ps, ok := out["problems"].([]any); code != 200 || !ok || len(ps) != 0 {
+		t.Fatalf("clean backtest = %d problems %v, want 200 and an empty list", code, out["problems"])
+	}
+}
+
 func TestBacktestQueryParameters(t *testing.T) {
 	create, get := backtestAPI(t, loadFixture(t))
 	id := create(`{"name":"q","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`)

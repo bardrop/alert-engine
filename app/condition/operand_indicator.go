@@ -32,8 +32,8 @@ func (s IndicatorSpec) Key() string {
 	return b.String()
 }
 
-// label reads like rsi(5min,time_period=14) or macd(1h).macd_signal.
-func (s IndicatorSpec) label() string {
+// Label reads like rsi(5min,time_period=14) or macd(1h).macd_signal.
+func (s IndicatorSpec) Label() string {
 	var b strings.Builder
 	b.WriteString(s.Name + "(" + s.Interval)
 	for _, k := range slices.Sorted(maps.Keys(s.Params)) {
@@ -105,7 +105,7 @@ func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) 
 		return nil, err
 	}
 	u.indicator(spec)
-	return indicatorOperand{spec: spec, label: spec.label()}, nil
+	return indicatorOperand{spec: spec, label: spec.Label()}, nil
 }
 
 // checkStream validates an indicator the engine computes from ticks, with
