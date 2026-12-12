@@ -248,8 +248,8 @@ func TestWorkerFetchesEachSymbolOnceForAllRules(t *testing.T) {
 // the refused indicator is not asked for again on every pass.
 func TestWorkerRefusedIndicatorMutesOnlyItsRules(t *testing.T) {
 	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
-	h.src.Source = &failingSource{Source: h.src.Source, name: "vibes", err: &market.APIError{Code: 400, Message: "invalid indicator"}}
-	h.create("bad", `{"left":{"indicator":{"name":"vibes","interval":"1day"}},"op":"gt","right":{"value":0}}`)
+	h.src.Source = &failingSource{Source: h.src.Source, name: "willr", err: &market.APIError{Code: 400, Message: "invalid indicator"}}
+	h.create("bad", `{"left":{"indicator":{"name":"willr","interval":"1day"}},"op":"gt","right":{"value":0}}`)
 	good := h.create("good", fmt.Sprintf(rsiAbove, 0))
 	h.pass()
 	h.pass()
@@ -257,7 +257,7 @@ func TestWorkerRefusedIndicatorMutesOnlyItsRules(t *testing.T) {
 	if len(as) != 1 || as[0].ID != good.ID+":AAPL:2026-12-11" {
 		t.Fatalf("alerts = %+v, want only the good rule's, on 2026-12-11", as)
 	}
-	want := map[string]int{"time_series": 1, "vibes": 1, "rsi": 1, "earnings": 1}
+	want := map[string]int{"time_series": 1, "willr": 1, "rsi": 1, "earnings": 1}
 	if !maps.Equal(h.src.calls, want) {
 		t.Fatalf("API calls = %v, want %v: a refused indicator counts as held", h.src.calls, want)
 	}

@@ -83,9 +83,9 @@ func TestBacktestEndpoint(t *testing.T) {
 // The API refusing a request (a 4xx but 429, such as a symbol not in the
 // plan) is about the rule, so it is a 400 with the reason, not a 502.
 func TestBacktestRefusalIs400(t *testing.T) {
-	plan := &market.APIError{Code: 403, Message: "vibes is not available with your plan"}
-	create, get := backtestAPI(t, &failingSource{Source: loadFixture(t), name: "vibes", err: plan})
-	refused := create(`{"name":"v","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"vibes","interval":"1day"}},"op":"gt","right":{"value":0}}}`)
+	plan := &market.APIError{Code: 403, Message: "willr is not available with your plan"}
+	create, get := backtestAPI(t, &failingSource{Source: loadFixture(t), name: "willr", err: plan})
+	refused := create(`{"name":"v","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"willr","interval":"1day"}},"op":"gt","right":{"value":0}}}`)
 	if code, out := get("/users/u1/rules/" + refused + "/backtest"); code != 400 || !strings.Contains(out["error"].(string), "not available") {
 		t.Fatalf("refused = %d %v, want 400 with the API's reason", code, out)
 	}
