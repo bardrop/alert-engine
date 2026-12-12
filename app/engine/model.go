@@ -34,9 +34,11 @@ func (t Tick) minute() time.Time {
 	return t.Minute
 }
 
-// Feed subscribes the live price stream to symbols. Subscribe must not block.
+// Feed subscribes the live price stream to symbols, and drops symbols no
+// rule uses any more. Neither may block.
 type Feed interface {
 	Subscribe(symbols ...string)
+	Unsubscribe(symbols ...string)
 }
 
 // ValidationError is a rejected eval request; its text says what to fix.

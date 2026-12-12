@@ -18,8 +18,21 @@ import (
 )
 
 type fakeFeed struct {
-	mu   sync.Mutex
-	subs []string
+	mu     sync.Mutex
+	subs   []string
+	unsubs []string
+}
+
+func (f *fakeFeed) Unsubscribe(symbols ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unsubs = append(f.unsubs, symbols...)
+}
+
+func (f *fakeFeed) unsubscribed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.unsubs)
 }
 
 func (f *fakeFeed) Subscribe(symbols ...string) {
@@ -287,4 +300,62 @@ func TestLiveSymbolsSubscribeAndFire(t *testing.T) {
 	if subs := h.feed.subscribed(); !slices.Contains(subs, "BTC/USD") || slices.Contains(subs, "EVAL:A") {
 		t.Fatalf("subscribed at boot = %v, want BTC/USD and never EVAL:", subs)
 	}
+}
+
+const priceAbove1 = `"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}`
+
+// When its last rule is deleted, a live symbol is dropped from the feed, so
+// the next stream connection does not subscribe it (each costs a stream
+// credit). A symbol another rule still uses stays; EVAL: symbols are never on
+// the feed.
+func TestDeletingTheLastRuleOnASymbolDropsItFromTheFeed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	three := h.rule("u1", `{"name":"a","symbols":["BTC/USD","ETH/USD","EVAL:A"],`+priceAbove1+`}`)
+	btc := h.rule("u2", `{"name":"b","symbols":["BTC/USD"],`+priceAbove1+`}`)
+	if err := h.rules.Delete(ctx, "u1", three.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.sync()
+	if got := h.feed.unsubscribed(); !slices.Equal(got, []string{"ETH/USD"}) {
+		t.Fatalf("dropped = %q, want [ETH/USD]: BTC/USD still has a rule", got)
+	}
+	if err := h.rules.Delete(ctx, "u2", btc.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.sync()
+	if got := h.feed.unsubscribed(); !slices.Equal(got, []string{"ETH/USD", "BTC/USD"}) {
+		t.Fatalf("dropped = %q, want [ETH/USD BTC/USD]", got)
+	}
+}
+
+// A dropped symbol may have missed prices, so a new rule on it fetches its
+// candles from the API again instead of reading a history with a hole.
+func TestRuleOnADroppedSymbolWarmsUpAgain(t *testing.T) {
+	h := newHarness(t)
+	calls := func() int {
+		h.hist.mu.Lock()
+		defer h.hist.mu.Unlock()
+		return h.hist.calls
+	}
+	waitCalls := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for calls() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("warm-ups = %d, want %d", calls(), n)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	body := `{"name":"s","symbols":["BTC/USD"],"condition":
+		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":2}},"op":"gt","right":{"value":1}}}`
+	r := h.rule("u1", body)
+	waitCalls(1)
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.sync()
+	h.rule("u1", body)
+	waitCalls(2)
 }

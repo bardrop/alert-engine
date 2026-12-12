@@ -239,12 +239,26 @@ func (r ruleAdded) apply(e *Engine, _ *batch) {
 	e.addRule(&x, nil)
 }
 
+// apply stops evaluating the rule. A live symbol left without rules is
+// dropped from the feed, and its warm-ups are forgotten: if a rule needs it
+// again, its candles may have a hole, so they are fetched again.
 func (r ruleRemoved) apply(e *Engine, _ *batch) {
+	var unused []string
 	for _, sl := range e.slots[r.ID] {
 		sl.removed = true
-		sl.sym.slots = slices.DeleteFunc(sl.sym.slots, func(x *slot) bool { return x == sl })
+		s := sl.sym
+		s.slots = slices.DeleteFunc(s.slots, func(x *slot) bool { return x == sl })
+		if len(s.slots) == 0 && !strings.HasPrefix(s.name, EvalPrefix) {
+			unused = append(unused, s.name)
+			for interval := range s.series {
+				delete(e.warming, s.name+" "+interval)
+			}
+		}
 	}
 	delete(e.slots, r.ID)
+	if len(unused) > 0 {
+		e.feed.Unsubscribe(unused...)
+	}
 }
 
 // apply replaces the history with the API's. The indicators jump, but no

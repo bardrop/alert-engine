@@ -1,11 +1,14 @@
 package market
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -193,5 +196,283 @@ func TestStreamReportsSubscribeStatus(t *testing.T) {
 		if !strings.Contains(got[symbol], "refused") {
 			t.Errorf("%s: reason %q, want a refusal", symbol, got[symbol])
 		}
+	}
+}
+
+// subscribeServer is a fake price stream. It records the "symbols" of every
+// subscribe, per connection, and sends back what reply returns for it, and
+// what beat returns for a heartbeat (nil beat: no reply). Replies go out from
+// their own goroutine, so a held reply never stops it reading. prices, if
+// set, runs beside each connection, like a feed that keeps sending.
+type subscribeServer struct {
+	reply  func(conn int, symbols string) []string
+	beat   func(conn int) []string
+	prices func(ctx context.Context, c *websocket.Conn)
+
+	mu   sync.Mutex
+	subs [][]string
+}
+
+func (f *subscribeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = c.CloseNow() }()
+	ctx := r.Context()
+	f.mu.Lock()
+	conn := len(f.subs)
+	f.subs = append(f.subs, []string{})
+	f.mu.Unlock()
+	if f.prices != nil {
+		go f.prices(ctx, c)
+	}
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var m struct {
+			Action string `json:"action"`
+			Params struct {
+				Symbols string `json:"symbols"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(data, &m) != nil {
+			continue
+		}
+		switch {
+		case m.Action == "subscribe":
+			f.mu.Lock()
+			f.subs[conn] = append(f.subs[conn], m.Params.Symbols)
+			f.mu.Unlock()
+			go func(symbols string) { writeAll(ctx, c, f.reply(conn, symbols)) }(m.Params.Symbols)
+		case m.Action == "heartbeat" && f.beat != nil:
+			go func() { writeAll(ctx, c, f.beat(conn)) }()
+		}
+	}
+}
+
+// got returns the subscribes of each connection so far.
+func (f *subscribeServer) got() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]string, len(f.subs))
+	for i, s := range f.subs {
+		out[i] = slices.Clone(s)
+	}
+	return out
+}
+
+func writeAll(ctx context.Context, c *websocket.Conn, msgs []string) {
+	for _, m := range msgs {
+		if c.Write(ctx, websocket.MessageText, []byte(m)) != nil {
+			return
+		}
+	}
+}
+
+// subscribeOK is Twelve Data's reply when it takes every symbol.
+func subscribeOK(symbols string) string {
+	var ok []string
+	for _, s := range strings.Split(symbols, ",") {
+		ok = append(ok, fmt.Sprintf(`{"symbol":%q}`, s))
+	}
+	return `{"event":"subscribe-status","status":"ok","success":[` + strings.Join(ok, ",") + `],"fails":null}`
+}
+
+const heartbeatOK = `{"event":"heartbeat","status":"ok"}`
+
+func priceEvent(symbol string, price float64) string {
+	return fmt.Sprintf(`{"event":"price","symbol":%q,"price":%v,"timestamp":%d}`, symbol, price, time.Now().Unix())
+}
+
+// keepSending sends a price for symbol every 20 ms until the connection ends:
+// a stalled connection still delivers the symbols it had.
+func keepSending(symbol string) func(ctx context.Context, c *websocket.Conn) {
+	return func(ctx context.Context, c *websocket.Conn) {
+		for ctx.Err() == nil {
+			if c.Write(ctx, websocket.MessageText, []byte(priceEvent(symbol, 1))) != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// logBuffer collects log output from any goroutine.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// tickCounter counts the prices each symbol got.
+type tickCounter struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (c *tickCounter) onTick(symbol string, _ float64, _, _ time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == nil {
+		c.n = map[string]int{}
+	}
+	c.n[symbol]++
+}
+
+func (c *tickCounter) count(symbol string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n[symbol]
+}
+
+// waitFor fails the test unless ok becomes true within 5 s.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// startStream runs s on a server until the test ends.
+func startStream(t *testing.T, srv *httptest.Server, s *Stream) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = s.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done; srv.Close() })
+}
+
+func wsURL(srv *httptest.Server) string { return "ws" + strings.TrimPrefix(srv.URL, "http") }
+
+// One subscribe is in flight at a time. Symbols asked for meanwhile go
+// together in one message once the reply comes, which keeps client events
+// far under Twelve Data's 100 a minute.
+func TestStreamSendsOneSubscribeAtATime(t *testing.T) {
+	release := make(chan struct{})
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string {
+		if symbols == "A" {
+			<-release
+		}
+		return []string{subscribeOK(symbols)}
+	}}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "the first subscribe", func() bool { g := fake.got(); return len(g) == 1 && len(g[0]) == 1 })
+	s.Subscribe("B")
+	s.Subscribe("C")
+	time.Sleep(300 * time.Millisecond) // time to send them, if the client did not wait
+	early := fake.got()[0]
+	close(release)
+	if len(early) != 1 {
+		t.Fatalf("subscribes before the first reply = %q, want only [A]", early)
+	}
+	waitFor(t, "the next subscribe", func() bool { return len(fake.got()[0]) == 2 })
+	if g := fake.got()[0]; g[1] != "B,C" {
+		t.Fatalf("subscribes = %q, want [A B,C]: symbols asked for meanwhile go in one message", g)
+	}
+}
+
+// Twelve Data can stop answering one connection: no reply to subscribes or
+// heartbeats, while the prices of symbols it had keep coming. A subscribe
+// without a reply within replyTimeout logs a warning that names its symbols
+// and reconnects. The new connection subscribes every symbol in one message,
+// and the new symbol gets prices.
+func TestStreamReconnectsWhenASubscribeGetsNoReply(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string {
+			if conn == 0 && symbols != "A" {
+				return nil // stalled
+			}
+			out := []string{subscribeOK(symbols)}
+			if strings.Contains(symbols, "B") {
+				out = append(out, priceEvent("B", 7))
+			}
+			return out
+		},
+		prices: keepSending("A"),
+	}
+	srv := httptest.NewServer(fake)
+	var logs logBuffer
+	var ticks tickCounter
+	s := NewStream(wsURL(srv), "KEY", ticks.onTick, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.replyTimeout, s.unansweredWait = 200*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "a price for A", func() bool { return ticks.count("A") > 0 })
+	s.Subscribe("B")
+	waitFor(t, "a price for B", func() bool { return ticks.count("B") > 0 })
+	if g := fake.got(); len(g) < 2 || len(g[1]) == 0 || g[1][0] != "A,B" {
+		t.Fatalf("subscribes per connection = %q, want the new connection to subscribe A,B in one message", g)
+	}
+	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "no reply to subscribe B within 200ms") {
+		t.Fatalf("log = %s\nwant a warning that the subscribe for B got no reply", l)
+	}
+}
+
+// A connection whose heartbeats get no reply is dead even while prices still
+// come, so the stream reconnects before a new symbol needs it. A connection
+// that answers its heartbeats is kept.
+func TestStreamReconnectsWhenHeartbeatsGetNoReply(t *testing.T) {
+	for _, answers := range []bool{false, true} {
+		fake := &subscribeServer{
+			reply:  func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} },
+			prices: keepSending("A"),
+		}
+		if answers {
+			fake.beat = func(int) []string { return []string{heartbeatOK} }
+		}
+		srv := httptest.NewServer(fake)
+		var logs logBuffer
+		s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+		s.heartbeat, s.heartbeatTimeout, s.unansweredWait = 20*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
+		s.Subscribe("A")
+		startStream(t, srv, s)
+		if answers {
+			time.Sleep(600 * time.Millisecond)
+			if n := len(fake.got()); n != 1 {
+				t.Fatalf("heartbeats answered: connections = %d, want 1\nlog = %s", n, logs.String())
+			}
+			continue
+		}
+		waitFor(t, "a reconnect", func() bool { return len(fake.got()) >= 2 })
+		if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "no heartbeat reply for 200ms") {
+			t.Fatalf("log = %s\nwant a warning that heartbeats got no reply", l)
+		}
+	}
+}
+
+// A symbol no rule uses any more is not subscribed on the next connection,
+// so it stops costing a stream credit.
+func TestStreamUnsubscribeDropsSymbolsOnReconnect(t *testing.T) {
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} }}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.readTimeout = 300 * time.Millisecond // silent after the reply: reconnects
+	s.Subscribe("A", "B")
+	startStream(t, srv, s)
+	waitFor(t, "the first subscribe", func() bool { g := fake.got(); return len(g) == 1 && len(g[0]) == 1 })
+	s.Unsubscribe("A")
+	waitFor(t, "a reconnect", func() bool { g := fake.got(); return len(g) >= 2 && len(g[1]) >= 1 })
+	if g := fake.got(); g[0][0] != "A,B" || g[1][0] != "B" {
+		t.Fatalf("subscribes per connection = %q, want [[A,B] [B]]", g)
 	}
 }

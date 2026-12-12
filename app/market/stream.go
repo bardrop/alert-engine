@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -19,7 +20,7 @@ import (
 const streamURL = "wss://ws.twelvedata.com/v1/quotes/price"
 
 // Stream is the Twelve Data price WebSocket. It keeps one connection open,
-// reconnects on any failure and resubscribes every symbol it was asked for.
+// reconnects on any failure and resubscribes every symbol in use.
 type Stream struct {
 	url         string
 	apiKey      string
@@ -27,11 +28,18 @@ type Stream struct {
 	onStatus    func(symbol, reason string)
 	log         *slog.Logger
 	readTimeout time.Duration // no message for this long: reconnect
-	heartbeat   time.Duration
+	heartbeat   time.Duration // how often a heartbeat is sent
+
+	// Twelve Data can stop answering one connection while it still sends the
+	// prices of the symbols it had, so new symbols get nothing. An event it
+	// does not answer in time means a new connection.
+	replyTimeout     time.Duration // no reply to a subscribe for this long: reconnect
+	heartbeatTimeout time.Duration // no reply to any heartbeat for this long: reconnect
+	unansweredWait   time.Duration // the first wait before reconnecting after that; it doubles while it goes on
 
 	mu      sync.Mutex
-	symbols map[string]bool // every symbol asked for
-	pending []string        // asked for, not yet sent on this connection
+	symbols map[string]bool // every symbol in use
+	pending []string        // in use, not yet sent on this connection
 	wake    chan struct{}   // pending has symbols
 }
 
@@ -48,17 +56,24 @@ func NewStream(url, apiKey string, onTick func(symbol string, price float64, min
 		onStatus = func(string, string) {}
 	}
 	return &Stream{
-		url:         cmp.Or(url, streamURL),
-		apiKey:      apiKey,
-		onTick:      onTick,
-		onStatus:    onStatus,
-		log:         log,
-		readTimeout: 20 * time.Second,
-		heartbeat:   10 * time.Second,
-		symbols:     map[string]bool{},
-		wake:        make(chan struct{}, 1),
+		url:              cmp.Or(url, streamURL),
+		apiKey:           apiKey,
+		onTick:           onTick,
+		onStatus:         onStatus,
+		log:              log,
+		readTimeout:      20 * time.Second,
+		heartbeat:        10 * time.Second,
+		replyTimeout:     5 * time.Second,
+		heartbeatTimeout: 30 * time.Second,
+		unansweredWait:   5 * time.Second,
+		symbols:          map[string]bool{},
+		wake:             make(chan struct{}, 1),
 	}
 }
+
+// maxUnansweredWait caps the wait before reconnecting while Twelve Data keeps
+// not answering.
+const maxUnansweredWait = time.Minute
 
 // Subscribe adds symbols. It never blocks and is safe from any goroutine;
 // symbols already added are skipped.
@@ -71,35 +86,65 @@ func (s *Stream) Subscribe(symbols ...string) {
 		}
 	}
 	s.mu.Unlock()
+	signal(s.wake)
+}
+
+// Unsubscribe drops symbols no rule uses any more, so the next connection
+// does not subscribe them: each subscribed symbol costs a stream credit. The
+// current connection keeps getting their prices until it ends. It never
+// blocks and is safe from any goroutine.
+func (s *Stream) Unsubscribe(symbols ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sym := range symbols {
+		delete(s.symbols, sym)
+	}
+	s.pending = slices.DeleteFunc(s.pending, func(sym string) bool { return !s.symbols[sym] })
+}
+
+// signal wakes whoever waits on c; one wake-up is enough.
+func signal(c chan<- struct{}) {
 	select {
-	case s.wake <- struct{}{}:
+	case c <- struct{}{}:
 	default:
 	}
 }
 
-// Run keeps the stream connected until ctx ends. Backoff between attempts
-// is 1 s, doubling to at most 5 s, and resets after a connection that
-// delivered messages.
+// Run keeps the stream connected until ctx ends. After a failure it waits
+// 1 s, doubling to at most 5 s, and starts again at 1 s after a connection
+// that delivered messages. When Twelve Data stops answering a connection, it
+// waits unansweredWait, doubling to at most maxUnansweredWait, until it
+// answers again.
 func (s *Stream) Run(ctx context.Context) error {
 	backoff := time.Second
+	var unanswered time.Duration
 	for {
 		if err := s.waitForSymbols(ctx); err != nil {
 			return nil
 		}
-		received, err := s.session(ctx)
+		out, err := s.session(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if received {
+		if out.received {
 			backoff = time.Second
 		}
-		s.log.Warn("market stream disconnected", "err", s.redact(err), "retry_in", backoff.String())
+		if out.answered {
+			unanswered = 0
+		}
+		wait := backoff
+		if errors.Is(err, errUnanswered) {
+			unanswered = min(max(2*unanswered, s.unansweredWait), maxUnansweredWait)
+			wait = unanswered
+		} else {
+			backoff = min(backoff*2, 5*time.Second)
+		}
+		s.log.Warn("market stream disconnected", "err", s.redact(err), "retry_in", wait.String())
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
-		backoff = min(backoff*2, 5*time.Second)
 	}
 }
 
@@ -119,53 +164,109 @@ func (s *Stream) waitForSymbols(ctx context.Context) error {
 	}
 }
 
-// session runs one connection. received reports whether any message came.
-func (s *Stream) session(ctx context.Context) (received bool, err error) {
+// outcome is how a connection went.
+type outcome struct {
+	received bool // a message came
+	answered bool // Twelve Data answered a subscribe or a heartbeat
+}
+
+// errUnanswered means Twelve Data stopped answering a connection's events.
+var errUnanswered = errors.New("twelve data stopped answering")
+
+// session runs one connection. A new connection subscribes every symbol in
+// one message. Subscribes go one at a time: the symbols asked for while one
+// waits for its reply go together in the next, which keeps client events far
+// under Twelve Data's 100 a minute.
+func (s *Stream) session(ctx context.Context) (out outcome, err error) {
 	conn, _, err := websocket.Dial(ctx, s.url+"?apikey="+s.apiKey, nil)
 	if err != nil {
-		return false, err
+		return out, err
 	}
 	defer func() { _ = conn.CloseNow() }()
 	conn.SetReadLimit(1 << 20)
 
-	s.mu.Lock()
-	all := slices.Sorted(maps.Keys(s.symbols))
-	s.pending = nil
-	s.mu.Unlock()
-	if err := s.send(ctx, conn, subscribe(all)); err != nil {
-		return false, err
-	}
-	s.log.Info("market stream connected", "symbols", len(all))
-
-	readErr := make(chan error, 1)
 	var got atomic.Bool
-	go func() { readErr <- s.read(ctx, conn, &got) }()
+	defer func() { out.received = got.Load() }()
+	subscribed := make(chan struct{}, 1) // a subscribe-status came
+	beat := make(chan struct{}, 1)       // a heartbeat reply came
+	readErr := make(chan error, 1)
+	go func() { readErr <- s.read(ctx, conn, &got, subscribed, beat) }()
+
+	var inFlight []string // the subscribe waiting for its reply
+	replyTimer := time.NewTimer(s.replyTimeout)
+	replyTimer.Stop()
+	defer replyTimer.Stop()
+	subscribeNext := func() error {
+		s.mu.Lock()
+		add := s.pending
+		s.pending = nil
+		s.mu.Unlock()
+		if len(add) == 0 {
+			return nil
+		}
+		if err := s.send(ctx, conn, subscribe(add)); err != nil {
+			return err
+		}
+		inFlight = add
+		replyTimer.Reset(s.replyTimeout)
+		return nil
+	}
+
+	s.mu.Lock()
+	s.pending = slices.Sorted(maps.Keys(s.symbols))
+	n := len(s.pending)
+	s.mu.Unlock()
+	if err := subscribeNext(); err != nil {
+		return out, err
+	}
+	s.log.Info("market stream connected", "symbols", n)
 
 	heartbeat := time.NewTicker(s.heartbeat)
 	defer heartbeat.Stop()
+	lastBeat := time.Now() // the last heartbeat reply, or the connect
 	for {
 		select {
 		case <-ctx.Done():
 			_ = conn.Close(websocket.StatusNormalClosure, "")
-			return got.Load(), ctx.Err()
+			return out, ctx.Err()
 		case err := <-readErr:
-			return got.Load(), err
-		case <-heartbeat.C:
-			if err := s.send(ctx, conn, map[string]string{"action": "heartbeat"}); err != nil {
-				return got.Load(), err
+			return out, err
+		case <-subscribed:
+			out.answered = true
+			inFlight = nil
+			replyTimer.Stop()
+			if err := subscribeNext(); err != nil {
+				return out, err
 			}
+		case <-beat:
+			out.answered = true
+			lastBeat = time.Now()
+		case <-heartbeat.C:
+			if time.Since(lastBeat) >= s.heartbeatTimeout {
+				return out, fmt.Errorf("%w: no heartbeat reply for %s", errUnanswered, s.heartbeatTimeout)
+			}
+			if err := s.send(ctx, conn, map[string]string{"action": "heartbeat"}); err != nil {
+				return out, err
+			}
+		case <-replyTimer.C:
+			return out, fmt.Errorf("%w: no reply to subscribe %s within %s", errUnanswered, describe(inFlight), s.replyTimeout)
 		case <-s.wake:
-			s.mu.Lock()
-			add := s.pending
-			s.pending = nil
-			s.mu.Unlock()
-			if len(add) > 0 {
-				if err := s.send(ctx, conn, subscribe(add)); err != nil {
-					return got.Load(), err
+			if inFlight == nil {
+				if err := subscribeNext(); err != nil {
+					return out, err
 				}
 			}
 		}
 	}
+}
+
+// describe lists symbols for a log line: at most 10, then how many more.
+func describe(symbols []string) string {
+	const most = 10
+	if len(symbols) <= most {
+		return strings.Join(symbols, ",")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(symbols[:most], ","), len(symbols)-most)
 }
 
 func subscribe(symbols []string) any {
@@ -204,8 +305,9 @@ const refused = "Twelve Data's price stream refused this symbol, so its rules ge
 
 // read delivers messages until a read fails or none arrives within
 // readTimeout (a silent connection is a dead one; heartbeats keep a live one
-// talking).
-func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool) error {
+// talking). It signals subscribed on each subscribe-status and beat on each
+// heartbeat reply.
+func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool, subscribed, beat chan<- struct{}) error {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, s.readTimeout)
 		_, data, err := conn.Read(rctx)
@@ -239,6 +341,9 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 			if len(m.Fails) > 0 || m.Status != "ok" {
 				s.log.Warn("market stream: subscribe failed", "status", m.Status, "fails", m.Fails, "messages", m.Messages)
 			}
+			signal(subscribed)
+		case "heartbeat":
+			signal(beat)
 		}
 	}
 }
