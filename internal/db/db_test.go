@@ -22,6 +22,8 @@ func TestOpenCreatesSchemaIdempotently(t *testing.T) {
 		if err := conn.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
 			t.Fatalf("journal_mode = %q (%v), want wal", mode, err)
 		}
-		conn.Close()
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
