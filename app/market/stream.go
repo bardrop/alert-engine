@@ -22,7 +22,7 @@ const streamURL = "wss://ws.twelvedata.com/v1/quotes/price"
 type Stream struct {
 	url         string
 	apiKey      string
-	onTick      func(symbol string, price float64, ts time.Time)
+	onTick      func(symbol string, price float64, minute, at time.Time)
 	log         *slog.Logger
 	readTimeout time.Duration // no message for this long: reconnect
 	heartbeat   time.Duration
@@ -33,8 +33,9 @@ type Stream struct {
 	wake    chan struct{}   // pending has symbols
 }
 
-// NewStream returns a Stream that calls onTick for every price event.
-func NewStream(apiKey string, onTick func(symbol string, price float64, ts time.Time), log *slog.Logger) *Stream {
+// NewStream returns a Stream that calls onTick for every price event, with
+// the minute the price belongs to and the time it arrived.
+func NewStream(apiKey string, onTick func(symbol string, price float64, minute, at time.Time), log *slog.Logger) *Stream {
 	return &Stream{
 		url:         streamURL,
 		apiKey:      apiKey,
@@ -173,7 +174,7 @@ type message struct {
 	Event     string  `json:"event"`
 	Symbol    string  `json:"symbol"`
 	Price     float64 `json:"price"`
-	Timestamp int64   `json:"timestamp"` // unix seconds, start of the minute
+	Timestamp int64   `json:"timestamp"` // unix seconds: the minute the price belongs to
 	Status    string  `json:"status"`
 	Fails     []struct {
 		Symbol string `json:"symbol"`
@@ -206,7 +207,7 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 		case "price":
 			if m.Symbol != "" && m.Timestamp > 0 {
 				s.log.Debug("tick", "symbol", m.Symbol, "price", m.Price)
-				s.onTick(m.Symbol, m.Price, tickTime(m.Timestamp, received))
+				s.onTick(m.Symbol, m.Price, tickMinute(m.Timestamp, received), received.UTC())
 			}
 		case "subscribe-status":
 			if len(m.Fails) > 0 || m.Status != "ok" {
@@ -216,16 +217,16 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 	}
 }
 
-// tickTime is when a price event happened. Twelve Data stamps events with
-// the start of the current minute, not the tick time, and pushes each event
-// as the price changes. So the arrival time is the tick time; the stamp is
-// only a lower bound (it wins when the local clock runs behind).
-func tickTime(stamp int64, received time.Time) time.Time {
-	ts := time.Unix(stamp, 0).UTC()
-	if received.After(ts) {
-		return received.UTC()
+// tickMinute is the minute a price event belongs to. Twelve Data stamps each
+// event with it; the event happened when it arrived. A stamp more than a
+// minute after the arrival is not trusted, as it would make every later
+// price look late: the arrival minute is used.
+func tickMinute(stamp int64, received time.Time) time.Time {
+	m := time.Unix(stamp, 0).UTC()
+	if m.Sub(received) > time.Minute {
+		return received.UTC().Truncate(time.Minute)
 	}
-	return ts
+	return m
 }
 
 // redact removes the API key from an error (a dial error carries the URL).

@@ -121,13 +121,13 @@ func (r *repository) commit(ctx context.Context, b *batch) (err error) {
 	}
 	defer func() { _ = symStmt.Close() }()
 	for _, s := range b.symbols {
-		st := symbolState{Price: s.price, Time: s.time.UnixNano()}
+		st := symbolState{Price: s.price, Time: unixNano(s.time), Minute: unixNano(s.minute)}
 		for interval, sr := range s.series {
 			if sr.open != nil {
 				if st.Open == nil {
 					st.Open = map[string]savedCandle{}
 				}
-				st.Open[interval] = savedCandle{Start: sr.open.start.UnixNano(), Close: sr.open.close}
+				st.Open[interval] = savedCandle{Start: sr.open.start.UnixNano(), Close: sr.open.close, Last: unixNano(sr.open.last)}
 			}
 			if err := saveCandles(ctx, tx, s.name, sr); err != nil {
 				return err

@@ -11,7 +11,8 @@ import (
 type symbol struct {
 	name   string
 	price  float64
-	time   time.Time
+	time   time.Time          // when the last price arrived
+	minute time.Time          // the newest minute seen; a price for an older one is late
 	ticked bool               // a tick has arrived (price and time are set)
 	series map[string]*series // candles and indicators, by interval
 	slots  []*slot            // the stream rules watching this symbol
@@ -44,14 +45,32 @@ type slot struct {
 
 // symbolState is the saved form of a symbol.
 type symbolState struct {
-	Price float64                `json:"price"`
-	Time  int64                  `json:"time"`           // unix nanoseconds
-	Open  map[string]savedCandle `json:"open,omitempty"` // the candle being built, by interval
+	Price  float64                `json:"price"`
+	Time   int64                  `json:"time"`             // unix nanoseconds; 0 before the first tick
+	Minute int64                  `json:"minute,omitempty"` // unix nanoseconds
+	Open   map[string]savedCandle `json:"open,omitempty"`   // the candle being built, by interval
 }
 
 type savedCandle struct {
 	Start int64   `json:"s"` // unix nanoseconds
 	Close float64 `json:"c"`
+	Last  int64   `json:"l,omitempty"` // unix nanoseconds
+}
+
+// unixNano is how a time is saved; the zero time is 0.
+func unixNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+// fromUnixNano reads a time saved by unixNano.
+func fromUnixNano(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n).UTC()
 }
 
 type stateKey struct{ rule, symbol string }

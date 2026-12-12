@@ -82,10 +82,12 @@ func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
 	}
 	for name, st := range saved {
 		s := e.symbol(name)
-		s.price, s.time, s.ticked = st.Price, time.Unix(0, st.Time).UTC(), true
-		e.prices[name] = quote{price: s.price, at: s.time}
+		s.price, s.time, s.minute = st.Price, fromUnixNano(st.Time), fromUnixNano(st.Minute)
+		if s.ticked = st.Time > 0; s.ticked {
+			e.prices[name] = quote{price: s.price, at: s.time}
+		}
 		for interval, c := range st.Open {
-			s.ensureSeries(interval).open = &candle{start: time.Unix(0, c.Start).UTC(), close: c.Close}
+			s.ensureSeries(interval).open = &candle{start: time.Unix(0, c.Start).UTC(), close: c.Close, last: fromUnixNano(c.Last)}
 		}
 	}
 	if err := e.repo.loadCandles(ctx, func(name, interval string, c candle) {
@@ -224,13 +226,7 @@ type (
 	}
 )
 
-func (t liveTick) apply(e *Engine, b *batch) {
-	if s := e.symbols[t.Symbol]; s != nil && s.ticked && t.Time.Before(s.time) {
-		e.log.Debug("dropped out-of-order live tick", "symbol", t.Symbol, "time", t.Time, "last", s.time)
-		return
-	}
-	e.tick(Tick(t), b)
-}
+func (t liveTick) apply(e *Engine, b *batch) { e.tick(Tick(t), b) }
 
 func (r ruleAdded) apply(e *Engine, _ *batch) {
 	x := rule.Rule(r)
@@ -247,10 +243,7 @@ func (r ruleRemoved) apply(e *Engine, _ *batch) {
 
 func (w warmUp) apply(e *Engine, b *batch) {
 	s := e.symbol(w.symbol)
-	if err := s.ensureSeries(w.interval).warm(w.candles); err != nil {
-		e.log.Error("warm-up", "symbol", w.symbol, "interval", w.interval, "err", err)
-		return
-	}
+	s.ensureSeries(w.interval).warm(w.candles)
 	b.touchSymbol(s)
 	e.log.Info("warmed up", "symbol", w.symbol, "interval", w.interval, "candles", len(w.candles))
 }
@@ -290,15 +283,24 @@ func (e *Engine) checkEval(ticks []Tick) error {
 	return nil
 }
 
-// tick updates the symbol and checks only the rules on that symbol.
+// tick updates the symbol and checks only the rules on that symbol. A price
+// for an older minute than the newest one is late: it corrects a closed
+// candle but is not the current price, and the rules are checked only if it
+// changed the candles.
 func (e *Engine) tick(t Tick, b *batch) {
 	s := e.symbol(t.Symbol)
-	s.price, s.time, s.ticked = t.Price, t.Time, true
+	m := t.minute()
+	late := s.ticked && m.Before(s.minute)
+	corrected := false
 	for _, sr := range s.series {
-		sr.add(t.Time, t.Price) // a candle that closes feeds the indicators before rules run
+		// A candle that closes feeds the indicators before rules run.
+		corrected = sr.add(m, t.Price) || corrected
 	}
 	b.touchSymbol(s)
-	if len(s.slots) == 0 {
+	if !late {
+		s.price, s.time, s.minute, s.ticked = t.Price, t.Time, m, true
+	}
+	if len(s.slots) == 0 || (late && !corrected) {
 		return
 	}
 	env := streamEnv{s}

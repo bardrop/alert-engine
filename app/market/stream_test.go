@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,9 +15,9 @@ import (
 )
 
 type got struct {
-	symbol string
-	price  float64
-	ts     time.Time
+	symbol     string
+	price      float64
+	minute, at time.Time
 }
 
 // fakeTwelveData accepts connections, records each first (subscribe) message,
@@ -44,8 +45,9 @@ func (f *fakeTwelveData) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if first {
 		_ = c.Write(r.Context(), websocket.MessageText,
 			[]byte(`{"event":"subscribe-status","status":"ok","success":[{"symbol":"BTC/USD"}],"fails":[]}`))
+		minute := time.Now().Add(-time.Minute).Truncate(time.Minute).Unix() // a price for the last minute
 		_ = c.Write(r.Context(), websocket.MessageText,
-			[]byte(`{"event":"price","symbol":"BTC/USD","price":90000.5,"timestamp":1797087600}`))
+			fmt.Appendf(nil, `{"event":"price","symbol":"BTC/USD","price":90000.5,"timestamp":%d}`, minute))
 	}
 	<-r.Context().Done() // silent until the client hangs up
 }
@@ -62,8 +64,8 @@ func TestStreamSubscribesDeliversAndReconnects(t *testing.T) {
 	defer srv.Close()
 
 	ticks := make(chan got, 10)
-	s := NewStream("KEY", func(symbol string, price float64, ts time.Time) {
-		ticks <- got{symbol, price, ts}
+	s := NewStream("KEY", func(symbol string, price float64, minute, at time.Time) {
+		ticks <- got{symbol, price, minute, at}
 	}, slog.New(slog.DiscardHandler))
 	s.url = "ws" + strings.TrimPrefix(srv.URL, "http")
 	s.readTimeout = time.Second // a silent connection is dropped after 1 s
@@ -75,8 +77,9 @@ func TestStreamSubscribesDeliversAndReconnects(t *testing.T) {
 
 	select {
 	case g := <-ticks:
-		if g.symbol != "BTC/USD" || g.price != 90000.5 || g.ts.Unix() != 1797087600 {
-			t.Fatalf("tick = %+v", g)
+		lastMinute := time.Now().Add(-time.Minute).Truncate(time.Minute)
+		if g.symbol != "BTC/USD" || g.price != 90000.5 || g.minute.After(lastMinute) || time.Since(g.at) > 5*time.Second {
+			t.Fatalf("tick = %+v, want BTC/USD 90000.5 for the last minute, arrived just now", g)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no tick reached onTick")
@@ -101,22 +104,25 @@ func TestStreamSubscribesDeliversAndReconnects(t *testing.T) {
 	}
 }
 
-// Twelve Data stamps price events with the start of the current minute, so
-// the arrival time is the tick time; the stamp is only a lower bound.
-func TestTickTime(t *testing.T) {
+// Twelve Data stamps a price event with the minute it belongs to; the event
+// happened when it arrived. A stamp far after the arrival is not trusted: it
+// would make every later price look late.
+func TestTickMinute(t *testing.T) {
 	sec := int64(1797087600)
 	base := time.Unix(sec, 0).UTC()
 	tests := []struct {
 		name     string
+		stamp    int64
 		received time.Time
 		want     time.Time
 	}{
-		{"arrives in the stamped second", base.Add(300 * time.Millisecond), base.Add(300 * time.Millisecond)},
-		{"arrives 48 s into the stamped minute", base.Add(48171 * time.Millisecond), base.Add(48171 * time.Millisecond)},
-		{"local clock behind the stamp", base.Add(-100 * time.Millisecond), base},
+		{"arrives in its minute", sec, base.Add(48 * time.Second), base},
+		{"arrives after its minute ended", sec, base.Add(61 * time.Second), base},
+		{"local clock a bit behind", sec, base.Add(-100 * time.Millisecond), base},
+		{"stamp far ahead of the arrival", sec + 600, base.Add(30 * time.Second), base},
 	}
 	for _, tt := range tests {
-		if got := tickTime(sec, tt.received); !got.Equal(tt.want) {
+		if got := tickMinute(tt.stamp, tt.received); !got.Equal(tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
 		}
 	}

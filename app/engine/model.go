@@ -20,7 +20,18 @@ const EvalPrefix = "EVAL:"
 type Tick struct {
 	Symbol string
 	Price  float64
-	Time   time.Time
+	Time   time.Time // when the price arrived: the triggered_at of its alerts
+	// Minute is the minute the price belongs to (the WebSocket timestamp):
+	// it picks the candle. Zero means Time, as an eval tick has one time.
+	Minute time.Time
+}
+
+// minute is the time that picks the tick's candle.
+func (t Tick) minute() time.Time {
+	if t.Minute.IsZero() {
+		return t.Time
+	}
+	return t.Minute
 }
 
 // Feed subscribes the live price stream to symbols. Subscribe must not block.

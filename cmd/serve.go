@@ -72,8 +72,8 @@ func serve(ctx context.Context, cfg config) error {
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callback closes over eng, which is set right after.
 	var eng *engine.Engine
-	stream := market.NewStream(cfg.APIKey, func(symbol string, price float64, ts time.Time) {
-		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: ts})
+	stream := market.NewStream(cfg.APIKey, func(symbol string, price float64, minute, at time.Time) {
+		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: at, Minute: minute})
 	}, log)
 	eng = engine.New(conn, stream, warmUps, log)
 	worker := daily.NewWorker(daily.NewService(dailyData), conn, log)
