@@ -1,3 +1,1428 @@
 <!doctype html>
-<title>Alert engine</title>
-<p>UI coming.</p>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Alert desk</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect width='20' height='20' rx='4' fill='%23141e2b'/%3E%3Cpolyline points='2,15 6,13 9,15 13,6 18,3' fill='none' stroke='%23dbe4ee' stroke-width='2' stroke-linejoin='round' stroke-linecap='round'/%3E%3Ccircle cx='10.8' cy='11' r='2.4' fill='%23f2b33d'/%3E%3C/svg%3E">
+<style>
+:root {
+  --ink: #0f1722;
+  --panel: #141e2b;
+  --raised: #1a2636;
+  --line: #243243;
+  --line-2: #31435a;
+  --text: #dbe4ee;
+  --muted: #8a9bb0;
+  --faint: #62758b;
+  --amber: #f2b33d;
+  --up: #38c98a;
+  --down: #ff7b72;
+  --stream: #58c4e6;
+  --daily: #b39cf5;
+  --focus: #9cc2ff;
+  --hdr: 52px;
+  --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --tick: "DIN Condensed", "Roboto Condensed", "Arial Narrow", "Helvetica Neue", sans-serif;
+  --num: "DIN Alternate", "Roboto Condensed", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { color-scheme: dark; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--ink); color: var(--text);
+  font: 13px/1.45 var(--ui); font-variant-numeric: tabular-nums;
+}
+h1, h2, h3, p { margin: 0; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---------- header ---------- */
+.top {
+  position: sticky; top: 0; z-index: 30; height: var(--hdr);
+  display: flex; align-items: center; gap: 20px; padding: 0 16px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 9px; }
+.brand svg { width: 22px; height: 22px; flex: none; }
+.brand h1 { font: 700 20px/1 var(--tick); letter-spacing: .04em; padding-top: 4px; white-space: nowrap; }
+.who { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.who label { color: var(--muted); }
+.who input { width: 160px; }
+.live { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.live .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.live.on .dot { background: var(--up); }
+.live.on .dot.beat { animation: beat 1.2s ease-out; }
+.live.down .dot { background: var(--down); }
+@keyframes beat {
+  from { box-shadow: 0 0 0 0 rgba(56, 201, 138, .55); }
+  to { box-shadow: 0 0 0 7px rgba(56, 201, 138, 0); }
+}
+.banner {
+  position: fixed; top: calc(var(--hdr) + 8px); left: 50%; transform: translateX(-50%); z-index: 40;
+  max-width: calc(100vw - 24px); padding: 7px 12px; border-radius: 6px;
+  background: #3a1f24; border: 1px solid rgba(255, 123, 114, .5); color: #ffd4cf; font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+}
+
+/* ---------- controls ---------- */
+input, select, textarea {
+  min-width: 0; height: 30px; padding: 0 8px; font-size: 13px;
+  background: var(--ink); color: var(--text); border: 1px solid var(--line-2); border-radius: 5px;
+}
+input::placeholder, textarea::placeholder { color: var(--faint); }
+input:focus, select:focus, textarea:focus { border-color: var(--focus); }
+select {
+  appearance: none; -webkit-appearance: none; padding-right: 22px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 5'%3E%3Cpath d='M0 0l4 5 4-5z' fill='%238a9bb0'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 7px center; background-size: 8px 5px;
+}
+select:disabled { opacity: .6; cursor: default; }
+textarea { width: 100%; height: auto; padding: 9px 10px; font: 12.5px/1.5 var(--mono); resize: vertical; }
+.btn {
+  height: 28px; padding: 0 11px; border-radius: 5px; font-size: 12.5px; font-weight: 550;
+  background: transparent; border: 1px solid var(--line-2); color: var(--text); white-space: nowrap;
+}
+.btn:hover { background: var(--raised); }
+.btn:disabled { opacity: .55; cursor: default; }
+.btn.primary { height: 32px; padding: 0 16px; background: var(--text); border-color: var(--text); color: var(--ink); font-weight: 650; }
+.btn.primary:hover { background: #fff; }
+.btn.danger { color: var(--down); border-color: rgba(255, 123, 114, .4); }
+.btn.danger:hover { background: rgba(255, 123, 114, .1); }
+.btn.ghost { border-color: transparent; color: var(--muted); }
+.btn.ghost:hover { color: var(--text); border-color: var(--line-2); background: transparent; }
+.seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--ink); }
+.seg button { height: 24px; padding: 0 10px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 650; }
+.seg button[aria-pressed="true"] { background: var(--line-2); color: var(--text); }
+.seg.small button { height: 22px; padding: 0 8px; font-size: 11.5px; }
+
+/* ---------- layout ---------- */
+.views { display: none; }
+.desk {
+  display: grid; gap: 12px; padding: 12px; max-width: 1680px; margin: 0 auto; align-items: start;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 440px);
+  grid-template-areas: "build feed" "rules feed";
+  grid-template-rows: auto 1fr;
+}
+.panel { min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.build { grid-area: build; }
+.rules { grid-area: rules; }
+.feed {
+  grid-area: feed; position: sticky; top: calc(var(--hdr) + 12px);
+  max-height: calc(100vh - var(--hdr) - 24px); display: flex; flex-direction: column;
+}
+.p-head { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.p-head h2 { display: flex; align-items: baseline; gap: 8px; font-size: 14px; font-weight: 650; }
+.p-head h2:focus { outline: none; }
+.p-head .right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.n { font: 700 15px/1 var(--num); color: var(--muted); }
+.n.amber { color: var(--amber); }
+.note-line { color: var(--muted); font-size: 12px; }
+.empty { padding: 20px 14px; color: var(--muted); }
+.empty .btn { margin-top: 10px; }
+
+/* ---------- builder ---------- */
+.starters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 12px 14px 0; }
+.starters > span { color: var(--muted); margin-right: 2px; }
+.starter {
+  height: 26px; padding: 0 10px; border-radius: 13px; font-size: 12px;
+  background: transparent; border: 1px dashed var(--line-2); color: var(--text);
+}
+.starter:hover { border-style: solid; background: var(--raised); }
+#ruleForm { display: flex; flex-direction: column; gap: 12px; padding: 12px 14px 14px; }
+.meta-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(0, 1.6fr); gap: 12px; }
+.fld { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fld > label, .lbl { color: var(--muted); font-size: 12px; }
+.fld small { color: var(--faint); font-size: 11.5px; }
+.fld.bad input, .symbox.bad { border-color: var(--down); }
+.symbox {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 30px; padding: 3px 4px;
+  background: var(--ink); border: 1px solid var(--line-2); border-radius: 5px; cursor: text;
+}
+.symbox:focus-within { border-color: var(--focus); outline: 2px solid var(--focus); outline-offset: 1px; }
+.symbox input { flex: 1; min-width: 90px; height: 22px; padding: 0 4px; border: 0; background: transparent; outline: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.chip {
+  display: inline-flex; align-items: center; gap: 2px; height: 22px; padding: 0 1px 0 7px;
+  background: var(--raised); border: 1px solid var(--line-2); border-radius: 3px;
+  font: 700 15px/1 var(--tick); letter-spacing: .04em;
+}
+.chip span { padding-top: 3px; }
+.chip button { width: 18px; height: 18px; border: 0; border-radius: 3px; background: transparent; color: var(--muted); font: 400 14px/1 var(--ui); }
+.chip button:hover { color: var(--down); }
+
+.group { display: flex; flex-direction: column; gap: 6px; }
+.group.nested { padding: 4px 0 4px 12px; margin-left: 4px; border-left: 2px solid var(--line-2); }
+.g-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.g-hint { color: var(--faint); font-size: 12px; }
+.g-body { display: flex; flex-direction: column; gap: 4px; }
+.g-join { padding-left: 10px; color: var(--faint); font-size: 11px; letter-spacing: .06em; }
+.g-foot { display: flex; gap: 4px; }
+.add { height: 26px; padding: 0 9px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px; }
+.add:hover { color: var(--text); border-color: var(--line-2); }
+.cmp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px; border-radius: 6px; background: var(--raised); border: 1px solid transparent; }
+.cmp.bad, .opd.bad { border-color: var(--down); }
+.opd { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px; border: 1px solid transparent; border-radius: 6px; }
+.opd.bad { border-style: dashed; }
+.op { font-weight: 650; }
+.op.up { color: var(--up); }
+.op.down { color: var(--down); }
+.op option, .kind option { color: var(--text); }
+input.num { width: 96px; }
+input.path { width: 290px; }
+input.w-name { width: 96px; }
+input.w-params { width: 150px; }
+input.w-out { width: 96px; }
+.pm { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
+.pm input { width: 50px; }
+.x { flex: none; width: 26px; height: 26px; margin-left: auto; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 17px; line-height: 1; }
+.x:hover { color: var(--down); background: rgba(255, 123, 114, .1); }
+.x:disabled { opacity: .3; cursor: default; color: var(--muted); background: transparent; }
+
+.readout { padding: 10px 12px; background: var(--ink); border: 1px solid var(--line); border-radius: 6px; }
+.sentence { font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.kindline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.t-lead { color: var(--muted); }
+.t-opd { font-weight: 550; }
+.t-num { font: 700 1.05em/1 var(--num); }
+.t-op { font-weight: 650; }
+.t-op.up { color: var(--up); }
+.t-op.down { color: var(--down); }
+.t-join { color: var(--muted); font-size: .78em; font-weight: 700; letter-spacing: .08em; }
+.t-paren { color: var(--faint); }
+.t-sym { font: 700 1.12em/1 var(--tick); letter-spacing: .04em; }
+.warn { color: var(--down); }
+.badge {
+  display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 6px; flex: none;
+  border: 1px solid; border-radius: 4px; font-size: 11px; font-weight: 650; letter-spacing: .02em;
+}
+.badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge.stream { color: var(--stream); border-color: rgba(88, 196, 230, .35); }
+.badge.daily { color: var(--daily); border-color: rgba(179, 156, 245, .35); }
+.badge.daily::before { border-radius: 1px; }
+.form-error { padding: 8px 10px; border-radius: 6px; background: rgba(255, 123, 114, .08); border: 1px solid rgba(255, 123, 114, .35); color: #ffc2bc; overflow-wrap: anywhere; }
+.form-error strong { color: var(--down); margin-right: 4px; }
+.note { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(242, 179, 61, .08); border: 1px solid rgba(242, 179, 61, .35); color: #f6d7a0; }
+.note .btn { margin-left: 8px; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.hint { color: var(--faint); font-size: 12px; }
+.ok { color: var(--up); font-size: 12.5px; }
+
+/* ---------- rules ---------- */
+.rule-list, .feed-list, .syms { margin: 0; padding: 0; list-style: none; }
+.rule { padding: 12px 14px; border-top: 1px solid var(--line); }
+.rule:first-child { border-top: 0; }
+.rule.fresh { animation: newrule 2.4s ease-out; }
+@keyframes newrule { from { background: rgba(56, 201, 138, .12); } to { background: transparent; } }
+.r-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.r-name { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.r-time { margin-left: auto; color: var(--faint); font-size: 12px; white-space: nowrap; }
+.r-cond { margin-top: 5px; overflow-wrap: anywhere; }
+.syms { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.sym { padding: 4px 6px 2px; border-radius: 3px; background: var(--raised); border: 1px solid var(--line); font: 700 14px/1 var(--tick); letter-spacing: .04em; }
+.more { height: 20px; padding: 0 6px; border: 0; background: transparent; color: var(--muted); text-decoration: underline; font-size: 12px; }
+.r-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+.confirm-q { color: var(--down); font-weight: 550; margin-right: 2px; }
+.fired-btn {
+  height: 20px; padding: 0 8px; border-radius: 10px; font-size: 11px; font-weight: 650;
+  background: rgba(242, 179, 61, .08); border: 1px solid rgba(242, 179, 61, .4); color: var(--amber);
+}
+.fired-btn:hover { background: rgba(242, 179, 61, .16); }
+.r-err { margin-top: 8px; color: #ffc2bc; }
+.bt { margin-top: 10px; padding: 10px 12px; border-radius: 6px; background: var(--ink); border: 1px solid var(--line); }
+.bt-err { color: #ffc2bc; overflow-wrap: anywhere; }
+.bt-err strong { color: var(--down); margin-right: 4px; }
+.bt-sum { margin-bottom: 8px; color: var(--muted); }
+.bt-sum b { color: var(--text); font: 700 15px/1 var(--num); }
+.tbl-wrap { max-height: 300px; overflow: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { position: sticky; top: 0; background: var(--ink); text-align: left; color: var(--muted); font-weight: 500; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.date { white-space: nowrap; font: 700 13px/1.3 var(--num); }
+td.tsym { white-space: nowrap; font: 700 14px/1.2 var(--tick); letter-spacing: .04em; }
+.muted { color: var(--muted); }
+
+/* ---------- fired feed ---------- */
+.filter { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--muted); }
+.filter b { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter .btn { margin-left: auto; }
+.feed-list { flex: 1; min-height: 0; overflow: auto; }
+.alert {
+  position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline; gap: 5px 10px; padding: 10px 14px 10px 16px; border-top: 1px solid var(--line);
+}
+.alert:first-child { border-top: 0; }
+.alert.fresh { animation: fresh 6s ease-out; }
+.alert.fresh::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--amber); }
+@keyframes fresh { from { background: rgba(242, 179, 61, .22); } to { background: rgba(242, 179, 61, 0); } }
+.a-sym { font: 700 22px/1 var(--tick); letter-spacing: .04em; padding-top: 3px; }
+.a-rule {
+  justify-self: start; max-width: 100%; padding: 0; border: 0; background: transparent; text-align: left;
+  color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.a-rule:hover { color: var(--text); text-decoration: underline; }
+.a-time { font: 700 14px/1 var(--num); white-space: nowrap; }
+.vals { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+.val {
+  display: inline-flex; align-items: baseline; gap: 6px; max-width: 100%; padding: 2px 7px;
+  background: var(--ink); border: 1px solid var(--line); border-radius: 3px; font-size: 11.5px;
+}
+.val .vk { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.val b { font: 700 13px/1.25 var(--num); }
+.a-meta { grid-column: 1 / -1; color: var(--faint); font-size: 11.5px; }
+
+/* ---------- phone and narrow ---------- */
+@media (max-width: 899px) {
+  :root { --hdr: 50px; }
+  .top { gap: 10px; padding: 0 10px; }
+  .brand h1 { font-size: 18px; }
+  .who input { width: 120px; }
+  .views {
+    display: flex; gap: 6px; position: sticky; top: var(--hdr); z-index: 25; padding: 6px 10px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .views button {
+    flex: 1; height: 36px; border-radius: 6px; border: 1px solid var(--line-2);
+    background: transparent; color: var(--muted); font-weight: 650;
+  }
+  .views button[aria-pressed="true"] { background: var(--line-2); color: var(--text); }
+  .views .n { font-size: 13px; margin-left: 4px; }
+  .desk { grid-template-columns: minmax(0, 1fr); grid-template-areas: none; grid-template-rows: none; gap: 10px; padding: 10px; }
+  .build, .rules, .feed { grid-area: auto; }
+  .feed { position: static; max-height: none; }
+  body[data-view="fired"] [data-pane]:not([data-pane="fired"]),
+  body[data-view="rules"] [data-pane]:not([data-pane="rules"]),
+  body[data-view="new"] [data-pane]:not([data-pane="new"]) { display: none; }
+  .meta-row { grid-template-columns: minmax(0, 1fr); }
+  input.path { width: 100%; }
+  .hint { display: none; }
+  .banner { top: calc(var(--hdr) + 54px); }
+}
+@media (max-width: 899px) and (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
+}
+@media (max-width: 420px) {
+  .brand h1 { display: none; }
+  .live #liveText { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .alert.fresh { background: rgba(242, 179, 61, .12); }
+}
+</style>
+</head>
+<body data-view="fired">
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <line x1="1" y1="11" x2="19" y2="11" stroke="#8a9bb0" stroke-width="1.2" stroke-dasharray="2 2"/>
+      <polyline points="1,15 6,13 9,15 13,6 19,3" fill="none" stroke="#dbe4ee" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="10.8" cy="11" r="2.3" fill="#f2b33d"/>
+    </svg>
+    <h1>Alert desk</h1>
+  </div>
+  <form class="who" id="userForm" autocomplete="off">
+    <label for="userId">User</label>
+    <input id="userId" name="user" spellcheck="false" autocapitalize="off" placeholder="user id" title="Press Enter to switch user">
+  </form>
+  <div class="live" id="live">
+    <span class="dot" id="liveDot" aria-hidden="true"></span><span id="liveText">Connecting</span>
+  </div>
+</header>
+<div class="banner" id="banner" role="status" hidden></div>
+
+<nav class="views" aria-label="Sections">
+  <button type="button" data-go="fired" aria-pressed="true">Fired<span class="n amber" id="vFired">0</span></button>
+  <button type="button" data-go="rules" aria-pressed="false">Rules<span class="n" id="vRules">0</span></button>
+  <button type="button" data-go="new" aria-pressed="false">New rule</button>
+</nav>
+
+<main class="desk">
+  <section class="panel build" id="builder" data-pane="new" aria-labelledby="buildTitle">
+    <div class="p-head">
+      <h2 id="buildTitle">New rule</h2>
+      <div class="right">
+        <div class="seg" role="group" aria-label="Editor">
+          <button type="button" id="modeBuilder" aria-pressed="true">Builder</button>
+          <button type="button" id="modeJson" aria-pressed="false">JSON</button>
+        </div>
+      </div>
+    </div>
+    <div class="starters" role="group" aria-labelledby="startLabel" id="starters">
+      <span id="startLabel">Start from</span>
+    </div>
+    <form id="ruleForm" novalidate>
+      <div id="paneBuilder">
+        <div class="meta-row">
+          <div class="fld" id="nameFld">
+            <label for="ruleName">Name</label>
+            <input id="ruleName" maxlength="200" placeholder="EUR/USD breakout" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="fld">
+            <label for="symInput">Symbols</label>
+            <div class="symbox" id="symBox">
+              <ul class="chips" id="symChips" aria-label="Chosen symbols"></ul>
+              <input id="symInput" placeholder="EUR/USD" spellcheck="false" autocomplete="off" autocapitalize="characters" aria-describedby="symHelp">
+            </div>
+            <small id="symHelp">Press Enter or comma to add one. Backspace removes the last.</small>
+          </div>
+        </div>
+        <div class="fld" style="margin-top:12px">
+          <span class="lbl" id="condLabel">Condition</span>
+          <div id="tree"></div>
+        </div>
+      </div>
+      <div id="paneJson" hidden>
+        <div class="fld">
+          <label for="jsonText">Request body</label>
+          <textarea id="jsonText" rows="16" spellcheck="false" aria-describedby="jsonHelp"></textarea>
+          <small id="jsonHelp">Sent exactly as written.</small>
+          <div class="note" id="jsonNote" role="alert" hidden></div>
+        </div>
+      </div>
+      <div class="readout">
+        <p class="sentence" id="sentence"></p>
+        <p class="kindline" id="kindLine"></p>
+      </div>
+      <div class="form-error" id="formError" role="alert" hidden></div>
+      <div class="actions">
+        <button type="submit" class="btn primary" id="createBtn">Create rule</button>
+        <button type="button" class="btn ghost" id="clearBtn">Clear</button>
+        <span class="hint">or Ctrl/⌘ + Enter</span>
+        <span class="ok" id="formOk" role="status"></span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel rules" id="rules" data-pane="rules" aria-labelledby="rulesTitle">
+    <div class="p-head">
+      <h2 id="rulesTitle" tabindex="-1">Active rules <span class="n" id="rulesCount">0</span></h2>
+      <div class="right">
+        <span class="note-line" id="rulesNote" role="status"></span>
+        <button type="button" class="btn ghost" id="refreshRules">Refresh</button>
+      </div>
+    </div>
+    <p class="empty" id="rulesErr" role="alert" hidden></p>
+    <div class="empty" id="rulesEmpty" hidden>
+      <p>No rules yet. Pick a starter or build one.</p>
+      <button type="button" class="btn" data-go="new" id="emptyNew">New rule</button>
+    </div>
+    <ul class="rule-list" id="ruleList"></ul>
+  </section>
+
+  <section class="panel feed" id="fired" data-pane="fired" aria-labelledby="firedTitle">
+    <div class="p-head">
+      <h2 id="firedTitle">Fired <span class="n amber" id="firedCount">0</span></h2>
+      <div class="right"><span class="note-line" id="sinceText"></span></div>
+    </div>
+    <div class="filter" id="filterBar" hidden></div>
+    <div class="empty" id="feedEmpty">
+      <p id="feedEmptyText">Nothing fired yet. New alerts show here within 2 s.</p>
+      <button type="button" class="btn" data-go="new">New rule</button>
+    </div>
+    <ol class="feed-list" id="feedList" aria-label="Fired alerts, newest first"></ol>
+  </section>
+</main>
+<div class="sr" id="announce" aria-live="polite"></div>
+<datalist id="fieldList"></datalist>
+
+<script>
+(() => {
+'use strict';
+
+/* ================= settings ================= */
+const KEY_USER = 'alertdesk.user';
+const POLL_MS = 2000;       // alerts poll period
+const LIMIT = 500;          // alerts per request
+const OVERLAP_MS = 5000;    // re-read the last 5 s each poll (dedupe by alert_id) so a late commit is not missed
+const KEEP = 2000;          // alerts kept in memory
+const SHOW = 300;           // alerts kept on screen
+const DAILY = '1day';
+const STREAM_IV = ['1min', '5min', '15min', '30min', '45min', '1h', '2h', '4h'];
+const OPS = [
+  { v: 'crosses_above', label: 'crosses above', word: 'crosses above', dir: 'up' },
+  { v: 'crosses_below', label: 'crosses below', word: 'crosses below', dir: 'down' },
+  { v: 'gt', label: '> above', word: '>', dir: 'up' },
+  { v: 'gte', label: '≥ at or above', word: '≥', dir: 'up' },
+  { v: 'lt', label: '< below', word: '<', dir: 'down' },
+  { v: 'lte', label: '≤ at or below', word: '≤', dir: 'down' },
+];
+const opInfo = v => OPS.find(o => o.v === v);
+// Stream indicators: [param key, short label, default]; outputs for multi-output ones.
+const IND = {
+  sma: { params: [['time_period', 'period', 9]] },
+  ema: { params: [['time_period', 'period', 9]] },
+  rsi: { params: [['time_period', 'period', 14]] },
+  macd: { params: [['fast_period', 'fast', 12], ['slow_period', 'slow', 26], ['signal_period', 'signal', 9]], outputs: ['macd', 'macd_signal', 'macd_hist'] },
+  bbands: { params: [['time_period', 'period', 20], ['sd', 'sd', 2]], outputs: ['upper_band', 'middle_band', 'lower_band'] },
+  roc: { params: [['time_period', 'period', 9]] },
+};
+const KINDS = [['price', 'Price'], ['indicator', 'Indicator'], ['field', 'Fundamental field'], ['value', 'Number']];
+const FIELDS = [
+  'earnings.earnings.0.surprise_prc',
+  'earnings.earnings.0.eps_actual',
+  'statistics.valuations_metrics.trailing_pe',
+  'statistics.valuations_metrics.forward_pe',
+  'statistics.valuations_metrics.price_to_book_mrq',
+  'income_statement.income_statement.0.sales',
+  'income_statement.income_statement.0.net_income',
+];
+const TEMPLATES = [
+  { label: 'EUR/USD crosses above 1.085', name: 'EUR/USD crosses above 1.085', symbols: ['EUR/USD'],
+    condition: { left: { price: {} }, op: 'crosses_above', right: { value: 1.085 } } },
+  { label: 'BTC/USD RSI(5min) below 30', name: 'BTC/USD RSI(5min) below 30', symbols: ['BTC/USD'],
+    condition: { left: { indicator: { name: 'rsi', interval: '5min', time_period: 14 } }, op: 'lt', right: { value: 30 } } },
+  { label: 'AAPL daily RSI(14) under 30', name: 'AAPL daily RSI(14) under 30', symbols: ['AAPL'],
+    condition: { left: { indicator: { name: 'rsi', interval: '1day', time_period: 14 } }, op: 'lt', right: { value: 30 } } },
+  { label: 'Earnings beat (surprise > 0)', name: 'Earnings beat', symbols: ['AAPL', 'MSFT'],
+    condition: { left: { field: 'earnings.earnings.0.surprise_prc' }, op: 'gt', right: { value: 0 } } },
+  { label: 'EUR/USD price + RSI', name: 'EUR/USD above 1.085 with low RSI', symbols: ['EUR/USD'],
+    condition: { all: [
+      { left: { price: {} }, op: 'crosses_above', right: { value: 1.085 } },
+      { left: { indicator: { name: 'rsi', interval: '5min', time_period: 14 } }, op: 'lt', right: { value: 40 } },
+    ] } },
+];
+
+/* ================= DOM helper: text always goes in as text ================= */
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  let value;
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'value') value = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : String(kid));
+  }
+  if (value !== undefined) el.value = value;
+  return el;
+}
+const $ = id => document.getElementById(id);
+const enc = encodeURIComponent;
+class HttpError extends Error {}
+async function readJSON(r) { try { return await r.json(); } catch { return null; } }
+function reasonOf(j, r) {
+  return j && typeof j.error === 'string' ? j.error : `The server answered ${r.status}${r.statusText ? ' ' + r.statusText : ''}.`;
+}
+
+/* ================= time and number formats ================= */
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+const dayFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const fullFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+function clock(d, ms) {
+  const t = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return ms ? `${t}.${pad(d.getMilliseconds(), 3)}` : t;
+}
+function sameDay(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); }
+function fmtWhen(iso, ms = true) {
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso);
+  return sameDay(d, new Date()) ? clock(d, ms) : `${dayFmt.format(d)}, ${clock(d, ms)}`;
+}
+function utcTip(iso, what) {
+  const d = new Date(iso);
+  const head = what ? what + '\n' : '';
+  return isNaN(d) ? String(iso) : `${head}Local: ${fullFmt.format(d)}\nUTC: ${iso}`;
+}
+function rel(iso) {
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  if (!Number.isFinite(s)) return String(iso);
+  if (s < 45) return 'just now';
+  const m = s / 60;
+  if (m < 59.5) return `${Math.max(1, Math.round(m))} min ago`;
+  const hr = m / 60;
+  if (hr < 23.5) return `${Math.round(hr)} h ago`;
+  const d = hr / 24;
+  return d < 30 ? `${Math.round(d)} d ago` : dayFmt.format(new Date(iso));
+}
+function timeEl(iso, text, cls, isRel, what) {
+  return h('time', { class: cls, datetime: iso, title: utcTip(iso, what), 'data-rel': isRel ? '1' : null }, text);
+}
+function fmtLag(ms) {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60e3) return `${(ms / 1000).toFixed(1)} s`;
+  if (ms < 3600e3) return `${Math.round(ms / 60e3)} min`;
+  return `${(ms / 3600e3).toFixed(1)} h`;
+}
+function fmtNum(v) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return String(v);
+  const a = Math.abs(v);
+  return v.toLocaleString(undefined, { maximumFractionDigits: a >= 1000 ? 2 : a >= 10 ? 3 : a >= 1 ? 5 : 6 });
+}
+
+/* ================= readable condition (works on the API's JSON) ================= */
+const tok = (cls, text) => h('span', { class: cls }, text);
+function opdText(o) {
+  if (!o || typeof o !== 'object') return '?';
+  if ('price' in o) return 'price';
+  if ('value' in o) return o.value === '' || o.value == null ? '…' : String(o.value);
+  if ('field' in o) return String(o.field || '…');
+  if ('indicator' in o) {
+    const v = o.indicator && typeof o.indicator === 'object' ? o.indicator : {};
+    const name = String(v.name || '…').toLowerCase();
+    const known = IND[name] ? IND[name].params.map(p => p[0]) : [];
+    const rank = k => (known.indexOf(k) + 1) || 99;
+    const keys = Object.keys(v).filter(k => k !== 'name' && k !== 'interval' && k !== 'output').sort((a, b) => rank(a) - rank(b));
+    const args = [v.interval || '…', ...keys.map(k => known.includes(k) ? String(v[k]) : `${k}=${v[k]}`)];
+    const out = v.output && String(v.output).toLowerCase() !== name ? '.' + v.output : '';
+    return `${name}(${args.join(', ')})${out}`;
+  }
+  return JSON.stringify(o);
+}
+function opdTok(o) { return tok(o && typeof o === 'object' && 'value' in o ? 't-num' : 't-opd', opdText(o)); }
+function describe(c, nested) {
+  if (!c || typeof c !== 'object') return [tok('warn', 'no condition')];
+  const mode = Array.isArray(c.all) ? 'all' : Array.isArray(c.any) ? 'any' : null;
+  if (mode) {
+    const items = c[mode];
+    if (!items.length) return [tok('warn', `empty ${mode.toUpperCase()} group`)];
+    const out = [];
+    const wrap = nested && items.length > 1;
+    if (wrap) out.push(tok('t-paren', '('));
+    items.forEach((it, i) => {
+      if (i) out.push(' ', tok('t-join', mode === 'all' ? 'AND' : 'OR'), ' ');
+      out.push(...describe(it, true));
+    });
+    if (wrap) out.push(tok('t-paren', ')'));
+    return out;
+  }
+  const op = opInfo(c.op);
+  return [opdTok(c.left), ' ', tok('t-op ' + (op ? op.dir : 'warn'), op ? op.word : String(c.op ?? '?')), ' ', opdTok(c.right)];
+}
+function kindOf(c) {
+  let intraday = false, daily = false;
+  (function walk(n) {
+    if (!n || typeof n !== 'object') return;
+    if (Array.isArray(n.all)) return n.all.forEach(walk);
+    if (Array.isArray(n.any)) return n.any.forEach(walk);
+    for (const side of [n.left, n.right]) {
+      if (!side || typeof side !== 'object') continue;
+      if ('field' in side) daily = true;
+      if (side.indicator && typeof side.indicator === 'object') {
+        if (side.indicator.interval === DAILY) daily = true; else intraday = true;
+      }
+    }
+  })(c);
+  return { kind: daily ? 'daily' : 'stream', mixed: daily && intraday };
+}
+function badge(kind) {
+  const tip = kind === 'daily' ? 'Checks once per closed daily candle' : 'Checks every live tick';
+  return h('span', { class: 'badge ' + (kind === 'daily' ? 'daily' : 'stream'), title: tip }, kind || 'stream');
+}
+function symText(list) {
+  const shown = list.slice(0, 6);
+  const out = [];
+  shown.forEach((s, i) => { if (i) out.push(', '); out.push(tok('t-sym', s)); });
+  if (list.length > shown.length) out.push(` and ${list.length - shown.length} more`);
+  return out;
+}
+
+/* ================= builder model ================= */
+let nid = 0;
+const mkGroup = (mode, children) => ({ id: ++nid, type: 'group', mode: mode || 'all', children: children || [] });
+const mkCmp = (left, op, right) => ({ id: ++nid, type: 'cmp', left: left || { kind: 'price' }, op: op || 'gt', right: right || { kind: 'value', value: '' } });
+const blankModel = () => ({ name: '', symbols: [], root: mkGroup('all', [mkCmp()]) });
+let model = blankModel();
+let mode = 'builder';
+
+function newInd(name, interval) {
+  const o = { kind: 'indicator', name, custom: '', interval: interval || '5min', params: {}, extra: {}, output: '', raw: '' };
+  if (IND[name]) {
+    for (const [k, , d] of IND[name].params) o.params[k] = String(d);
+    if (IND[name].outputs) o.output = IND[name].outputs[0];
+  } else {
+    o.interval = DAILY;
+  }
+  return o;
+}
+function newOpd(kind, prev) {
+  if (kind === 'price') return { kind };
+  if (kind === 'value') return { kind, value: '' };
+  if (kind === 'field') return { kind, field: '' };
+  return newInd('rsi', prev && prev.kind === 'indicator' ? prev.interval : '5min');
+}
+function numOrText(s) {
+  const t = String(s ?? '').trim();
+  return t !== '' && Number.isFinite(Number(t)) ? Number(t) : t;
+}
+function opdJSON(o) {
+  if (o.kind === 'price') return { price: {} };
+  if (o.kind === 'value') return { value: numOrText(o.value) };
+  if (o.kind === 'field') return { field: o.field };
+  const meta = IND[o.name];
+  const ind = { name: meta ? o.name : o.custom, interval: o.interval };
+  if (meta) {
+    for (const [k] of meta.params) {
+      const t = String(o.params[k] ?? '').trim();
+      if (t !== '') ind[k] = numOrText(t);
+    }
+    Object.assign(ind, o.extra);
+    if (meta.outputs) ind.output = o.output || meta.outputs[0];
+  } else {
+    for (const part of String(o.raw || '').split(',')) {
+      const m = /^\s*([^=\s]+)\s*=\s*(.+?)\s*$/.exec(part);
+      if (m) ind[m[1]] = numOrText(m[2]);
+    }
+    if (o.output.trim()) ind.output = o.output.trim();
+  }
+  return { indicator: ind };
+}
+function nodeJSON(n) {
+  return n.type === 'group'
+    ? { [n.mode]: n.children.map(nodeJSON) }
+    : { left: opdJSON(n.left), op: n.op, right: opdJSON(n.right) };
+}
+// A root group with one comparison is sent as the bare comparison.
+function condJSON(root) {
+  return root.children.length === 1 && root.children[0].type === 'cmp' ? nodeJSON(root.children[0]) : nodeJSON(root);
+}
+function ruleBody() { return { name: model.name, symbols: model.symbols.slice(), condition: condJSON(model.root) }; }
+
+// JSON -> builder model. Throws a short reason when the builder cannot show it.
+function modelFrom(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('the body must be a JSON object');
+  const extra = Object.keys(body).filter(k => k !== 'name' && k !== 'symbols' && k !== 'condition');
+  if (extra.length) throw new Error(`the builder has no place for "${extra[0]}"`);
+  if (body.name != null && typeof body.name !== 'string') throw new Error('"name" must be text');
+  const syms = body.symbols == null ? [] : body.symbols;
+  if (!Array.isArray(syms) || syms.some(s => typeof s !== 'string')) throw new Error('"symbols" must be a list of text');
+  let root = body.condition == null ? mkGroup('all', [mkCmp()]) : nodeFrom(body.condition, 'condition');
+  if (root.type !== 'group') root = mkGroup('all', [root]);
+  return { name: body.name || '', symbols: syms.slice(), root };
+}
+function nodeFrom(c, path) {
+  if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error(`${path} must be an object`);
+  const keys = Object.keys(c);
+  if (keys.length === 1 && (keys[0] === 'all' || keys[0] === 'any')) {
+    const list = c[keys[0]];
+    if (!Array.isArray(list) || !list.length) throw new Error(`${path}.${keys[0]} must be a list with at least one item`);
+    return mkGroup(keys[0], list.map((x, i) => nodeFrom(x, `${path}.${keys[0]}[${i}]`)));
+  }
+  if (keys.slice().sort().join() !== 'left,op,right') throw new Error(`${path} needs "all", "any", or "left", "op" and "right"`);
+  if (!opInfo(c.op)) throw new Error(`${path}.op "${c.op}" is not an operator the builder knows`);
+  return mkCmp(opdFrom(c.left, path + '.left'), c.op, opdFrom(c.right, path + '.right'));
+}
+function opdFrom(j, path) {
+  if (!j || typeof j !== 'object' || Array.isArray(j) || Object.keys(j).length !== 1) throw new Error(`${path} must be one operand`);
+  const [k, v] = Object.entries(j)[0];
+  if (k === 'price') return { kind: 'price' };
+  if (k === 'value') {
+    if (v != null && typeof v !== 'number' && typeof v !== 'string') throw new Error(`${path}.value must be a number`);
+    return { kind: 'value', value: v == null ? '' : String(v) };
+  }
+  if (k === 'field') {
+    if (typeof v !== 'string') throw new Error(`${path}.field must be text`);
+    return { kind: 'field', field: v };
+  }
+  if (k === 'indicator') {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${path}.indicator must be an object`);
+    const name = String(v.name ?? '').toLowerCase();
+    const rest = Object.entries(v).filter(([kk]) => kk !== 'name' && kk !== 'interval' && kk !== 'output');
+    if (IND[name]) {
+      const o = newInd(name, String(v.interval ?? '5min'));
+      for (const [kk, vv] of rest) {
+        if (IND[name].params.some(p => p[0] === kk)) o.params[kk] = String(vv); else o.extra[kk] = vv;
+      }
+      if (v.output != null) o.output = String(v.output);
+      return o;
+    }
+    const o = newInd('other');
+    o.custom = name;
+    o.raw = rest.map(([a, b]) => `${a}=${b}`).join(', ');
+    o.output = v.output != null ? String(v.output) : '';
+    return o;
+  }
+  throw new Error(`${path} has an unknown operand "${k}"`);
+}
+
+/* ================= builder UI ================= */
+function findParent(g, node) {
+  for (const c of g.children) {
+    if (c === node) return g;
+    if (c.type === 'group') { const p = findParent(c, node); if (p) return p; }
+  }
+  return null;
+}
+function removeNode(node) {
+  let p = findParent(model.root, node);
+  if (!p) return;
+  p.children.splice(p.children.indexOf(node), 1);
+  while (p !== model.root && p.children.length === 0) {
+    const pp = findParent(model.root, p);
+    pp.children.splice(pp.children.indexOf(p), 1);
+    p = pp;
+  }
+  if (!model.root.children.length) model.root.children.push(mkCmp());
+  renderTree(`n${p.id}-addc`);
+}
+function renderTree(focusId) {
+  const keep = focusId || (document.activeElement && document.activeElement.id);
+  $('tree').replaceChildren(groupEl(model.root, null));
+  if (keep) {
+    const el = document.getElementById(keep);
+    if (el && !el.disabled) el.focus();
+  }
+  changed();
+}
+function segBtn(id, label, on, fn) {
+  return h('button', { type: 'button', id, 'aria-pressed': String(on), onclick: fn }, label);
+}
+function groupEl(g, parent) {
+  const body = h('div', { class: 'g-body' });
+  g.children.forEach((c, i) => {
+    if (i) body.append(h('div', { class: 'g-join', 'aria-hidden': 'true' }, g.mode === 'all' ? 'and' : 'or'));
+    body.append(c.type === 'group' ? groupEl(c, g) : cmpEl(c, g));
+  });
+  const setMode = m => { g.mode = m; renderTree(`n${g.id}-${m}`); };
+  return h('div', { class: parent ? 'group nested' : 'group', role: 'group', 'aria-label': parent ? 'Group' : 'Condition', 'data-node': g.id },
+    h('div', { class: 'g-head' },
+      h('div', { class: 'seg small', role: 'group', 'aria-label': 'Match' },
+        segBtn(`n${g.id}-all`, 'ALL of', g.mode === 'all', () => setMode('all')),
+        segBtn(`n${g.id}-any`, 'ANY of', g.mode === 'any', () => setMode('any'))),
+      h('span', { class: 'g-hint' }, g.mode === 'all' ? 'every line must hold' : 'one line is enough'),
+      parent && h('button', { type: 'button', class: 'x', id: `n${g.id}-rm`, title: 'Remove group', 'aria-label': 'Remove group', onclick: () => removeNode(g) }, '×')),
+    body,
+    h('div', { class: 'g-foot' },
+      h('button', { type: 'button', class: 'add', id: `n${g.id}-addc`, onclick: () => {
+        const c = mkCmp(); g.children.push(c); renderTree(`n${c.id}-left-kind`);
+      } }, '+ condition'),
+      h('button', { type: 'button', class: 'add', id: `n${g.id}-addg`, onclick: () => {
+        const ng = mkGroup(g.mode === 'all' ? 'any' : 'all', [mkCmp()]);
+        g.children.push(ng); renderTree(`n${ng.children[0].id}-left-kind`);
+      } }, '+ group')));
+}
+function cmpEl(c, g) {
+  const only = g === model.root && g.children.length === 1;
+  const op = opInfo(c.op);
+  return h('div', { class: 'cmp', 'data-node': c.id },
+    opdEl(c, 'left'),
+    h('select', { class: 'op ' + (op ? op.dir : ''), id: `n${c.id}-op`, 'aria-label': 'Comparison', value: c.op, onchange: e => {
+      c.op = e.target.value; e.target.className = 'op ' + opInfo(c.op).dir; changed();
+    } }, OPS.map(o => h('option', { value: o.v }, o.label))),
+    opdEl(c, 'right'),
+    h('button', { type: 'button', class: 'x', id: `n${c.id}-rm`, title: 'Remove condition', 'aria-label': 'Remove condition', disabled: only, onclick: () => removeNode(c) }, '×'));
+}
+function opdEl(c, side) {
+  const o = c[side], pre = `n${c.id}-${side}`, sideName = side === 'left' ? 'Left' : 'Right';
+  const wrap = h('div', { class: 'opd', 'data-side': side },
+    h('select', { class: 'kind', id: `${pre}-kind`, 'aria-label': `${sideName} side`, value: o.kind, onchange: e => {
+      c[side] = newOpd(e.target.value, o); renderTree(`${pre}-kind`);
+    } }, KINDS.map(([v, l]) => h('option', { value: v }, l))));
+  if (o.kind === 'value') {
+    wrap.append(h('input', { class: 'num', id: `${pre}-val`, inputmode: 'decimal', autocomplete: 'off', 'aria-label': `${sideName} number`,
+      placeholder: 'number', value: o.value, oninput: e => { o.value = e.target.value; changed(); } }));
+  } else if (o.kind === 'field') {
+    wrap.append(h('input', { class: 'path', id: `${pre}-field`, list: 'fieldList', autocomplete: 'off', spellcheck: 'false',
+      'aria-label': `${sideName} field path`, placeholder: 'earnings.earnings.0.surprise_prc', value: o.field,
+      oninput: e => { o.field = e.target.value.trim(); changed(); } }));
+  } else if (o.kind === 'indicator') {
+    wrap.append(...indEls(o, pre, sideName));
+  }
+  return wrap;
+}
+function indEls(o, pre, sideName) {
+  const meta = IND[o.name];
+  const els = [h('select', { id: `${pre}-ind`, 'aria-label': `${sideName} indicator`, value: o.name, onchange: e => {
+    Object.assign(o, newInd(e.target.value, o.interval)); renderTree(`${pre}-ind`);
+  } }, Object.keys(IND).map(n => h('option', { value: n }, n)), h('option', { value: 'other' }, 'other (daily only)'))];
+  if (!meta) {
+    els.push(h('input', { class: 'w-name', id: `${pre}-custom`, 'aria-label': `${sideName} indicator name`, placeholder: 'name, e.g. adx',
+      spellcheck: 'false', autocomplete: 'off', value: o.custom, oninput: e => { o.custom = e.target.value.trim().toLowerCase(); changed(); } }));
+  }
+  const ivs = meta ? [...STREAM_IV, DAILY] : [DAILY];
+  if (!ivs.includes(o.interval)) ivs.unshift(o.interval);
+  els.push(h('select', { id: `${pre}-iv`, 'aria-label': `${sideName} interval`, disabled: !meta,
+    title: meta ? 'Candle interval' : 'Other indicators run on daily candles only', value: o.interval,
+    onchange: e => { o.interval = e.target.value; changed(); } }, ivs.map(v => h('option', { value: v }, v === DAILY ? '1day (daily)' : v))));
+  if (meta) {
+    for (const [k, label, d] of meta.params) {
+      els.push(h('label', { class: 'pm' }, label, h('input', { id: `${pre}-${k}`, inputmode: 'decimal', autocomplete: 'off',
+        placeholder: String(d), value: o.params[k] ?? '', oninput: e => { o.params[k] = e.target.value; changed(); } })));
+    }
+    if (meta.outputs) {
+      els.push(h('select', { id: `${pre}-out`, 'aria-label': `${sideName} output`, value: o.output || meta.outputs[0],
+        onchange: e => { o.output = e.target.value; changed(); } }, meta.outputs.map(v => h('option', { value: v }, v))));
+    }
+  } else {
+    els.push(h('input', { class: 'w-params', id: `${pre}-raw`, 'aria-label': `${sideName} parameters`, placeholder: 'time_period=14',
+      spellcheck: 'false', autocomplete: 'off', value: o.raw, oninput: e => { o.raw = e.target.value; changed(); } }));
+    els.push(h('input', { class: 'w-out', id: `${pre}-outtxt`, 'aria-label': `${sideName} output, optional`, placeholder: 'output',
+      spellcheck: 'false', autocomplete: 'off', value: o.output, oninput: e => { o.output = e.target.value; changed(); } }));
+  }
+  return els;
+}
+
+/* symbols chip input */
+function renderSyms() {
+  $('symChips').replaceChildren(...model.symbols.map((s, i) => h('li', { class: 'chip' },
+    h('span', {}, s),
+    h('button', { type: 'button', 'aria-label': `Remove ${s}`, title: `Remove ${s}`, onclick: () => {
+      model.symbols.splice(i, 1); renderSyms(); changed(); $('symInput').focus();
+    } }, '×'))));
+}
+function addSyms(text) {
+  let added = false;
+  for (const p of String(text).split(/[\s,]+/)) {
+    const s = p.trim().toUpperCase();
+    if (s && !model.symbols.includes(s)) { model.symbols.push(s); added = true; }
+  }
+  if (added) { renderSyms(); changed(); }
+}
+function commitPendingSym() {
+  const inp = $('symInput');
+  if (inp.value.trim()) { addSyms(inp.value); inp.value = ''; }
+}
+
+/* readout: the live sentence and the rule kind */
+function changed() {
+  clearMarks();
+  $('formOk').textContent = '';
+  renderReadout();
+}
+function renderReadout() {
+  const s = $('sentence'), k = $('kindLine');
+  let cond, syms;
+  if (mode === 'json') {
+    let j;
+    try { j = JSON.parse($('jsonText').value); } catch (e) {
+      s.replaceChildren(tok('warn', 'The JSON is not valid yet: ' + e.message));
+      k.replaceChildren();
+      return;
+    }
+    cond = j && j.condition;
+    syms = j && Array.isArray(j.symbols) ? j.symbols.map(String) : [];
+  } else {
+    cond = condJSON(model.root);
+    syms = model.symbols;
+  }
+  let parts;
+  try { parts = describe(cond); } catch { parts = [tok('warn', 'this condition has an unknown shape')]; }
+  s.replaceChildren(tok('t-lead', 'Fires when '), ...parts, tok('t-lead', ' on '), ...(syms.length ? symText(syms) : [tok('warn', 'no symbol yet')]));
+  const kd = kindOf(cond);
+  if (kd.mixed) {
+    k.replaceChildren(tok('warn', "Intraday indicators can't share a rule with daily data (1day indicators or fields). Split it into two rules."));
+  } else {
+    k.replaceChildren(badge(kd.kind), kd.kind === 'daily'
+      ? 'Checks once per closed daily candle. Fires at once if it already holds on the last one.'
+      : 'Checks every live tick.');
+  }
+}
+function syncForm() {
+  $('ruleName').value = model.name;
+  renderSyms();
+  renderTree();
+}
+// keepModel: go back to the builder as it was, without reading the JSON.
+function setEditor(m, keepModel) {
+  if (m === mode) return;
+  if (m === 'json') {
+    commitPendingSym();
+    $('jsonText').value = JSON.stringify(ruleBody(), null, 2);
+    $('jsonNote').hidden = true;
+  } else if (!keepModel) {
+    let next;
+    try { next = modelFrom(JSON.parse($('jsonText').value)); } catch (e) { showJsonNote(e.message); return; }
+    model = next;
+    mode = 'builder';
+    syncForm();
+  }
+  $('jsonNote').hidden = true;
+  mode = m;
+  $('paneBuilder').hidden = m !== 'builder';
+  $('paneJson').hidden = m !== 'json';
+  $('modeBuilder').setAttribute('aria-pressed', String(m === 'builder'));
+  $('modeJson').setAttribute('aria-pressed', String(m === 'json'));
+  hideError();
+  renderReadout();
+}
+function showJsonNote(msg) {
+  const note = $('jsonNote');
+  note.replaceChildren(`Can't open this in the builder: ${msg}. Fix it here, or drop your JSON edits.`,
+    h('button', { type: 'button', class: 'btn', onclick: () => {
+      setEditor('builder', true);
+    } }, 'Drop JSON edits'));
+  note.hidden = false;
+}
+function useTemplate(t) {
+  model = modelFrom({ name: t.name, symbols: t.symbols, condition: t.condition });
+  syncForm();
+  if (mode === 'json') { $('jsonText').value = JSON.stringify(ruleBody(), null, 2); $('jsonNote').hidden = true; renderReadout(); }
+  hideError();
+  (mode === 'json' ? $('jsonText') : $('ruleName')).focus();
+}
+
+/* create */
+let busy = false;
+function hideError() { $('formError').hidden = true; clearMarks(); }
+function showError(reason) {
+  const box = $('formError');
+  box.replaceChildren(h('strong', {}, 'Not created.'), ' ', reason);
+  box.hidden = false;
+  markBad(reason);
+}
+function clearMarks() {
+  document.querySelectorAll('.bad').forEach(el => el.classList.remove('bad'));
+}
+// Point at the part of the builder that a 400 reason names, e.g. "condition.all[1].right: ...".
+function markBad(reason) {
+  if (mode !== 'builder') return;
+  if (/^name\b/.test(reason)) { $('nameFld').classList.add('bad'); return; }
+  if (/^symbols\b/.test(reason)) { $('symBox').classList.add('bad'); return; }
+  const m = /^condition((?:\.(?:all|any)\[\d+\])*)(?:\.(left|right|op))?/.exec(reason);
+  if (!m) return;
+  let node = model.root.children.length === 1 && model.root.children[0].type === 'cmp' ? model.root.children[0] : model.root;
+  for (const step of m[1].match(/\[\d+\]/g) || []) {
+    if (!node || node.type !== 'group') return;
+    node = node.children[Number(step.slice(1, -1))];
+  }
+  if (!node) return;
+  const el = document.querySelector(`[data-node="${node.id}"]`);
+  if (!el) return;
+  const side = m[2] === 'left' || m[2] === 'right' ? el.querySelector(`:scope > .opd[data-side="${m[2]}"]`) : null;
+  (side || el).classList.add('bad');
+}
+async function createRule() {
+  if (busy) return;
+  if (mode === 'builder') commitPendingSym();
+  const text = mode === 'json' ? $('jsonText').value : JSON.stringify(ruleBody());
+  const g0 = gen, btn = $('createBtn');
+  busy = true; btn.disabled = true; btn.textContent = 'Creating…';
+  hideError(); $('formOk').textContent = '';
+  try {
+    const r = await fetch(`/users/${enc(user)}/rules`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text });
+    const j = await readJSON(r);
+    if (g0 !== gen) return;
+    if (r.status === 201 && j && j.rule_id) onCreated(j);
+    else showError(reasonOf(j, r));
+  } catch {
+    if (g0 === gen) showError("Can't reach the server. The rule was not saved. Try again.");
+  } finally {
+    busy = false; btn.disabled = false; btn.textContent = 'Create rule';
+  }
+}
+function onCreated(r) {
+  upsertRule(r);
+  model = blankModel();
+  syncForm();
+  if (mode === 'json') { $('jsonText').value = JSON.stringify(ruleBody(), null, 2); renderReadout(); }
+  $('formOk').textContent = `Created “${r.name}”. ` + (r.kind === 'daily'
+    ? 'It checks closed daily candles and may fire right away.'
+    : 'It checks every live tick.');
+  pollSoon();
+}
+
+/* ================= rules ================= */
+let rules = [];                 // newest first
+let rulesLoaded = false;
+const ruleNames = new Map();    // rule_id -> {name, deleted}
+const ruleUI = new Map();       // rule_id -> {bt, confirm, deleting, error, allSyms}
+const ruleEls = new Map();      // rule_id -> <li>
+const byNewest = (a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0);
+
+function setRules(list) {
+  list = list.slice().sort(byNewest);
+  const ids = new Set(list.map(r => r.rule_id));
+  for (const r of rules) if (!ids.has(r.rule_id)) { const n = ruleNames.get(r.rule_id); if (n) n.deleted = true; }
+  for (const r of list) ruleNames.set(r.rule_id, { name: r.name, deleted: false });
+  const same = list.length === rules.length && list.every((r, i) => r.rule_id === rules[i].rule_id);
+  rules = list;
+  if (!same || !ruleEls.size) renderRules();
+  refreshFeedNames();
+}
+function upsertRule(r) {
+  ruleNames.set(r.rule_id, { name: r.name, deleted: false });
+  rules = [r, ...rules.filter(x => x.rule_id !== r.rule_id)].sort(byNewest);
+  renderRules();
+  const li = ruleEls.get(r.rule_id);
+  if (li) li.classList.add('fresh');
+  refreshFeedNames();
+}
+function renderRules() {
+  ruleEls.clear();
+  $('ruleList').replaceChildren(...rules.map(r => { const li = ruleEl(r); ruleEls.set(r.rule_id, li); return li; }));
+  $('rulesEmpty').hidden = !rulesLoaded || rules.length > 0;
+  $('rulesCount').textContent = rules.length;
+  $('vRules').textContent = rules.length;
+}
+function rerenderRule(id, focusAct) {
+  const r = rules.find(x => x.rule_id === id), old = ruleEls.get(id);
+  if (!r || !old) return;
+  const act = focusAct || (old.contains(document.activeElement) && document.activeElement.dataset.act);
+  const li = ruleEl(r);
+  old.replaceWith(li);
+  ruleEls.set(id, li);
+  if (act) { const el = li.querySelector(`[data-act="${act}"]`); if (el) el.focus(); }
+}
+function setUI(id, patch, focusAct) {
+  ruleUI.set(id, Object.assign({}, ruleUI.get(id), patch));
+  rerenderRule(id, focusAct);
+}
+function ruleEl(r) {
+  const ui = ruleUI.get(r.rule_id) || {};
+  const n = firedBy.get(r.rule_id) || 0;
+  const syms = Array.isArray(r.symbols) ? r.symbols : [];
+  const MAX = 8;
+  const actions = ui.confirm
+    ? [h('span', { class: 'confirm-q' }, 'Delete this rule?'),
+       h('button', { type: 'button', class: 'btn danger', 'data-act': 'yes', onclick: () => deleteRule(r) }, 'Delete'),
+       h('button', { type: 'button', class: 'btn', 'data-act': 'no', onclick: () => setUI(r.rule_id, { confirm: false }, 'del') }, 'Keep')]
+    : [h('button', { type: 'button', class: 'btn', 'data-act': 'bt', 'aria-expanded': String(!!ui.bt),
+         onclick: () => (ui.bt && ui.bt.state !== 'loading' ? setUI(r.rule_id, { bt: null }, 'bt') : ui.bt ? null : runBacktest(r)) },
+         ui.bt ? (ui.bt.state === 'loading' ? 'Running…' : 'Hide backtest') : 'Backtest 30 days'),
+       h('button', { type: 'button', class: 'btn danger', 'data-act': 'del', disabled: !!ui.deleting,
+         onclick: () => setUI(r.rule_id, { confirm: true, error: null }, 'no') }, ui.deleting ? 'Deleting…' : 'Delete')];
+  return h('li', { class: 'rule', 'data-rule': r.rule_id, onkeydown: e => {
+      if (e.key === 'Escape' && (ruleUI.get(r.rule_id) || {}).confirm) setUI(r.rule_id, { confirm: false }, 'del');
+    } },
+    h('div', { class: 'r-top' },
+      h('h3', { class: 'r-name' }, r.name),
+      badge(r.kind),
+      h('button', { type: 'button', class: 'fired-btn', 'data-fired': '1', hidden: n === 0, title: 'Show only this rule in Fired',
+        onclick: () => filterFeed(r.rule_id) }, `${n} fired`),
+      h('span', { class: 'r-time' }, 'created ', timeEl(r.created_at, rel(r.created_at), null, true))),
+    h('p', { class: 'r-cond' }, ...describe(r.condition)),
+    h('ul', { class: 'syms', 'aria-label': 'Symbols' },
+      (ui.allSyms ? syms : syms.slice(0, MAX)).map(s => h('li', { class: 'sym' }, s)),
+      syms.length > MAX && h('li', {}, h('button', { type: 'button', class: 'more', 'data-act': 'more',
+        onclick: () => setUI(r.rule_id, { allSyms: !ui.allSyms }, 'more') }, ui.allSyms ? 'Show less' : `+${syms.length - MAX} more`))),
+    h('div', { class: 'r-actions' }, ...actions),
+    ui.error && h('p', { class: 'r-err', role: 'alert' }, ui.error),
+    ui.bt && btEl(r, ui.bt));
+}
+function valChips(values) {
+  return h('div', { class: 'vals' }, Object.entries(values || {}).map(([k, v]) =>
+    h('span', { class: 'val', title: `${k} = ${v}` },
+      h('span', { class: 'vk' }, k.replace(/\b[a-z_]+=/g, '')),
+      h('b', {}, fmtNum(v)))));
+}
+function btEl(r, bt) {
+  const box = h('div', { class: 'bt', role: 'region', 'aria-label': `Backtest of ${r.name}` });
+  if (bt.state === 'loading') {
+    box.append(h('p', { class: 'muted' }, 'Running a 30-day backtest on closed daily candles…'));
+  } else if (bt.state === 'error') {
+    box.append(h('p', { class: 'bt-err' }, h('strong', {}, 'Backtest failed.'), ' ', bt.error));
+  } else if (!bt.hits.length) {
+    box.append(h('p', { class: 'muted' }, 'No hits in the last 30 days.'));
+  } else {
+    const hits = bt.hits.slice().sort((a, b) => (a.triggered_at < b.triggered_at ? 1 : a.triggered_at > b.triggered_at ? -1 : 0));
+    const shown = hits.slice(0, 500);
+    box.append(
+      h('p', { class: 'bt-sum' }, h('b', {}, String(hits.length)), hits.length === 1 ? ' hit in the last 30 days' : ' hits in the last 30 days',
+        shown.length < hits.length ? `, newest ${shown.length} shown` : ''),
+      h('div', { class: 'tbl-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Day'), h('th', { scope: 'col' }, 'Symbol'), h('th', { scope: 'col' }, 'Values'))),
+        h('tbody', {}, shown.map(x => h('tr', {},
+          h('td', { class: 'date', title: 'Daily candle date (UTC)' }, x.triggered_at),
+          h('td', { class: 'tsym' }, x.symbol),
+          h('td', {}, valChips(x.values))))))));
+  }
+  return box;
+}
+async function loadRules(quiet) {
+  const g0 = gen;
+  try {
+    const r = await fetch(`/users/${enc(user)}/rules`, { cache: 'no-store' });
+    const j = await readJSON(r);
+    if (g0 !== gen) return;
+    if (!r.ok) throw new HttpError(reasonOf(j, r));
+    rulesLoaded = true;
+    $('rulesErr').hidden = true;
+    setRules(Array.isArray(j && j.rules) ? j.rules : []);
+  } catch (e) {
+    if (g0 !== gen || quiet) return;
+    $('rulesErr').textContent = e instanceof HttpError ? `Rules did not load: ${e.message}` : "Can't reach the server to load rules. Retrying.";
+    $('rulesErr').hidden = false;
+  }
+}
+async function runBacktest(r) {
+  const g0 = gen, id = r.rule_id;
+  setUI(id, { bt: { state: 'loading' }, error: null }, 'bt');
+  let bt;
+  try {
+    const res = await fetch(`/users/${enc(user)}/rules/${enc(id)}/backtest?days=30`, { cache: 'no-store' });
+    const j = await readJSON(res);
+    bt = res.ok ? { state: 'done', hits: Array.isArray(j && j.alerts) ? j.alerts : [] } : { state: 'error', error: reasonOf(j, res) };
+  } catch {
+    bt = { state: 'error', error: "Can't reach the server. Try again." };
+  }
+  if (g0 === gen && ruleEls.has(id)) setUI(id, { bt });
+}
+async function deleteRule(r) {
+  const g0 = gen, id = r.rule_id;
+  setUI(id, { confirm: false, deleting: true, error: null }, 'del');
+  try {
+    const res = await fetch(`/users/${enc(user)}/rules/${enc(id)}`, { method: 'DELETE' });
+    if (g0 !== gen) return;
+    if (res.ok || res.status === 404) {
+      rules = rules.filter(x => x.rule_id !== id);
+      const n = ruleNames.get(id); if (n) n.deleted = true;
+      ruleUI.delete(id);
+      renderRules();
+      refreshFeedNames();
+      note($('rulesNote'), res.ok ? `Deleted “${r.name}”.` : `“${r.name}” was already gone.`);
+      $('rulesTitle').focus();
+    } else {
+      setUI(id, { deleting: false, error: reasonOf(await readJSON(res), res) });
+    }
+  } catch {
+    if (g0 === gen) setUI(id, { deleting: false, error: "Can't reach the server. The rule was not deleted." });
+  }
+}
+function note(el, text) {
+  el.textContent = text;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.textContent = ''; }, 5000);
+}
+
+/* ================= fired feed ================= */
+let alerts = [];                // newest first
+const seen = new Set();         // alert_id
+const firedBy = new Map();      // rule_id -> count
+let total = 0, unseen = 0, filter = null;
+let startSince = '', lastSeen = '', catchingUp = true;
+
+function ruleLabel(id) {
+  const n = ruleNames.get(id);
+  if (n) return n.deleted ? `${n.name} (deleted)` : n.name;
+  return rulesLoaded ? 'deleted rule' : 'rule …';
+}
+function alertEl(a, flash) {
+  const lag = Date.parse(a.detected_at) - Date.parse(a.triggered_at);
+  const li = h('li', { class: flash ? 'alert fresh' : 'alert' },
+    h('span', { class: 'a-sym' }, a.symbol),
+    h('button', { type: 'button', class: 'a-rule', 'data-rule': a.rule_id, title: 'Show only this rule', onclick: () => filterFeed(a.rule_id) }, ruleLabel(a.rule_id)),
+    timeEl(a.triggered_at, fmtWhen(a.triggered_at), 'a-time', false, 'Triggered'),
+    valChips(a.values),
+    h('p', { class: 'a-meta' }, 'Detected ', timeEl(a.detected_at, fmtWhen(a.detected_at), null, false, 'Detected'),
+      Number.isFinite(lag) ? `, ${fmtLag(Math.max(0, lag))} after it triggered` : ''));
+  if (flash) setTimeout(() => li.classList.remove('fresh'), 6000);
+  return li;
+}
+function addAlerts(batch, flash) {
+  const fresh = [];
+  for (const a of batch) {
+    if (!a || seen.has(a.alert_id)) continue;
+    seen.add(a.alert_id);
+    fresh.push(a);
+    firedBy.set(a.rule_id, (firedBy.get(a.rule_id) || 0) + 1);
+  }
+  if (!fresh.length) return 0;
+  total += fresh.length;
+  const newest = fresh.slice().reverse();          // the API sends oldest first
+  alerts = newest.concat(alerts);
+  if (alerts.length > KEEP) alerts.length = KEEP;
+  const ol = $('feedList'), frag = document.createDocumentFragment();
+  for (const a of newest) if (!filter || a.rule_id === filter) frag.append(alertEl(a, flash));
+  ol.prepend(frag);
+  while (ol.children.length > SHOW) ol.lastElementChild.remove();
+  for (const id of new Set(fresh.map(a => a.rule_id))) updateFiredBtn(id);
+  updateFeedMeta();
+  if (fresh.some(a => !ruleNames.has(a.rule_id))) loadRules(true);
+  if (flash) {
+    const syms = [...new Set(newest.map(a => a.symbol))].slice(0, 5).join(', ');
+    $('announce').textContent = `${fresh.length} new alert${fresh.length > 1 ? 's' : ''}: ${syms}`;
+    if (document.hidden) { unseen += fresh.length; setTitle(); }
+  }
+  return fresh.length;
+}
+function updateFiredBtn(id) {
+  const li = ruleEls.get(id);
+  const btn = li && li.querySelector('[data-fired]');
+  if (!btn) return;
+  btn.textContent = `${firedBy.get(id) || 0} fired`;
+  btn.hidden = false;
+}
+function updateFeedMeta() {
+  $('firedCount').textContent = total;
+  $('vFired').textContent = total;
+  const visible = $('feedList').children.length;
+  $('feedEmpty').hidden = visible > 0;
+  $('feedEmptyText').textContent = filter
+    ? 'This rule has not fired yet. Alerts show here within 2 s.'
+    : 'Nothing fired yet. New alerts show here within 2 s.';
+  $('sinceText').textContent = startSince ? `since ${fmtWhen(startSince, false)}` : '';
+  $('sinceText').title = startSince ? utcTip(startSince) : '';
+}
+function renderFeed() {
+  const list = (filter ? alerts.filter(a => a.rule_id === filter) : alerts).slice(0, SHOW);
+  $('feedList').replaceChildren(...list.map(a => alertEl(a, false)));
+  const bar = $('filterBar');
+  if (filter) {
+    bar.replaceChildren('Only', h('b', { 'data-rule': filter }, ruleLabel(filter)),
+      h('button', { type: 'button', class: 'btn', onclick: () => filterFeed(null) }, 'Show all'));
+    bar.hidden = false;
+  } else {
+    bar.hidden = true;
+  }
+  updateFeedMeta();
+}
+function filterFeed(id) {
+  filter = id;
+  renderFeed();
+  if (id && matchMedia('(max-width: 899px)').matches) go('fired');
+}
+function refreshFeedNames() {
+  document.querySelectorAll('#feedList [data-rule], #filterBar [data-rule]').forEach(el => {
+    el.textContent = ruleLabel(el.getAttribute('data-rule'));
+  });
+}
+function setTitle() { document.title = unseen ? `(${unseen}) Alert desk` : 'Alert desk'; }
+
+/* polling: one chain only; since is inclusive, so results are deduped by alert_id */
+let gen = 0, pollTimer = 0, polling = false, pollAgain = false, noOverlap = false;
+function sinceParam() {
+  if (lastSeen === startSince || noOverlap) return lastSeen;
+  const back = new Date(Date.parse(lastSeen) - OVERLAP_MS).toISOString();
+  return back < startSince ? startSince : back;
+}
+function schedulePoll(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(runPoll, ms); }
+function pollSoon() { schedulePoll(300); }
+async function runPoll() {
+  if (polling) { pollAgain = true; return; }
+  polling = true;
+  const g0 = gen;
+  let next = POLL_MS;
+  try {
+    const r = await fetch(`/users/${enc(user)}/alerts?since=${enc(sinceParam())}&limit=${LIMIT}`, { cache: 'no-store' });
+    const j = await readJSON(r);
+    if (g0 === gen) {
+      if (!r.ok) throw new HttpError(reasonOf(j, r));
+      const list = Array.isArray(j && j.alerts) ? j.alerts : [];
+      for (const a of list) if (a && a.detected_at > lastSeen) lastSeen = a.detected_at;
+      const added = addAlerts(list, !catchingUp);
+      const full = list.length >= LIMIT;
+      noOverlap = full && added === 0;   // a full page of repeats: step past the overlap window
+      catchingUp = full;
+      if (full) next = 0;
+      setLive(true);
+    }
+  } catch (e) {
+    if (g0 === gen) setLive(false, e);
+  } finally {
+    polling = false;
+  }
+  if (pollAgain) { pollAgain = false; next = 0; }
+  schedulePoll(next);
+}
+function setLive(ok, err) {
+  const live = $('live'), dot = $('liveDot'), banner = $('banner');
+  live.classList.toggle('on', ok);
+  live.classList.toggle('down', !ok);
+  $('liveText').textContent = ok ? 'Live' : 'Offline';
+  if (ok) {
+    live.title = `Last check ${clock(new Date())}. Checks every 2 s.`;
+    dot.classList.remove('beat'); void dot.offsetWidth; dot.classList.add('beat');
+    banner.hidden = true;
+    if (!rulesLoaded) loadRules(false);
+  } else {
+    const msg = err instanceof HttpError ? `Alerts did not load: ${err.message} Retrying every 2 s.` : "Can't reach the server. Retrying every 2 s.";
+    live.title = msg;
+    banner.textContent = msg;
+    banner.hidden = false;
+  }
+}
+
+/* ================= user, views, boot ================= */
+let user = 'demo';
+try { user = (localStorage.getItem(KEY_USER) || '').trim() || 'demo'; } catch { /* storage off */ }
+function switchUser(id) {
+  user = id;
+  try { localStorage.setItem(KEY_USER, id); } catch { /* storage off */ }
+  $('userId').value = id;
+  gen++;
+  rules = []; rulesLoaded = false; ruleNames.clear(); ruleUI.clear(); ruleEls.clear();
+  alerts = []; seen.clear(); firedBy.clear(); total = 0; unseen = 0; filter = null; setTitle();
+  startSince = new Date(Date.now() - 24 * 3600e3).toISOString();
+  lastSeen = startSince; catchingUp = true; noOverlap = false;
+  $('rulesErr').hidden = true; $('formOk').textContent = ''; hideError();
+  renderRules();
+  renderFeed();
+  loadRules(false);
+  schedulePoll(0);
+}
+function applyUser() {
+  const v = $('userId').value.trim();
+  if (!v) { $('userId').value = user; return; }
+  if (v !== user) switchUser(v);
+}
+function go(view) {
+  document.body.dataset.view = view;
+  document.querySelectorAll('.views button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.go === view)));
+}
+
+function boot() {
+  for (const t of TEMPLATES) {
+    $('starters').append(h('button', { type: 'button', class: 'starter', onclick: () => useTemplate(t) }, t.label));
+  }
+  $('fieldList').replaceChildren(...FIELDS.map(f => h('option', { value: f })));
+
+  $('userForm').addEventListener('submit', e => { e.preventDefault(); applyUser(); });
+  $('userId').addEventListener('change', applyUser);
+  document.addEventListener('click', e => {
+    const b = e.target.closest('[data-go]');
+    if (b) go(b.dataset.go);
+  });
+
+  $('modeBuilder').addEventListener('click', () => setEditor('builder'));
+  $('modeJson').addEventListener('click', () => setEditor('json'));
+  $('jsonText').addEventListener('input', () => { $('jsonNote').hidden = true; hideError(); $('formOk').textContent = ''; renderReadout(); });
+  $('ruleName').addEventListener('input', e => { model.name = e.target.value; changed(); });
+  const symInput = $('symInput');
+  symInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      addSyms(symInput.value); symInput.value = '';
+    } else if (e.key === 'Backspace' && !symInput.value && model.symbols.length) {
+      model.symbols.pop(); renderSyms(); changed();
+    }
+  });
+  symInput.addEventListener('input', () => {
+    const v = symInput.value;
+    if (/[\s,]/.test(v)) {
+      const parts = v.split(/[\s,]+/);
+      const last = /[\s,]$/.test(v) ? '' : parts.pop();
+      addSyms(parts.join(','));
+      symInput.value = last;
+    }
+  });
+  symInput.addEventListener('blur', commitPendingSym);
+  $('symBox').addEventListener('click', e => { if (e.target === e.currentTarget || e.target.id === 'symChips') symInput.focus(); });
+
+  const form = $('ruleForm');
+  form.addEventListener('submit', e => { e.preventDefault(); createRule(); });
+  form.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); createRule(); }
+  });
+  $('clearBtn').addEventListener('click', () => {
+    model = blankModel();
+    syncForm();
+    if (mode === 'json') { $('jsonText').value = JSON.stringify(ruleBody(), null, 2); $('jsonNote').hidden = true; renderReadout(); }
+    hideError();
+  });
+  $('refreshRules').addEventListener('click', () => loadRules(false));
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && unseen) { unseen = 0; setTitle(); }
+  });
+  window.addEventListener('focus', () => loadRules(true));
+  setInterval(() => loadRules(true), 15000);
+  setInterval(() => {
+    document.querySelectorAll('time[data-rel]').forEach(el => { el.textContent = rel(el.getAttribute('datetime')); });
+  }, 30000);
+
+  syncForm();
+  switchUser(user);
+}
+boot();
+})();
+</script>
+</body>
+</html>
