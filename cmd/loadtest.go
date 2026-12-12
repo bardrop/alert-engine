@@ -12,7 +12,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,7 +37,7 @@ const (
 
 // loadtestOpts are the loadtest flags.
 type loadtestOpts struct {
-	url, token                                   string
+	url                                          string
 	users, rules, symbols, ticks, batch, senders int
 	seed                                         uint64
 }
@@ -49,9 +48,6 @@ func loadtestCmd() *cobra.Command {
 		Use:   "loadtest",
 		Short: "Drive a running server with many users, rules and EVAL: symbols, then print latency and alert numbers",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if o.token == "" {
-				o.token = os.Getenv("EVAL_TOKEN") // read here, so --help never shows it
-			}
 			if err := o.check(); err != nil {
 				return err
 			}
@@ -65,7 +61,6 @@ func loadtestCmd() *cobra.Command {
 	}
 	f := c.Flags()
 	f.StringVar(&o.url, "url", "http://localhost:8080", "server base URL")
-	f.StringVar(&o.token, "token", "", "bearer token for POST /eval/ticks (default $EVAL_TOKEN)")
 	f.IntVar(&o.users, "users", 300, "users that own the rules")
 	f.IntVar(&o.rules, "rules", 3000, "rules in total, spread evenly over the users")
 	f.IntVar(&o.symbols, "symbols", 1000, "EVAL: symbols")
@@ -78,8 +73,6 @@ func loadtestCmd() *cobra.Command {
 
 func (o loadtestOpts) check() error {
 	switch {
-	case o.token == "":
-		return errors.New("no token: pass --token or set EVAL_TOKEN")
 	case o.users < 1 || o.symbols < 1 || o.batch < 1 || o.senders < 1:
 		return errors.New("--users, --symbols, --batch and --senders must be at least 1")
 	case o.rules < 0 || o.ticks < 0:
@@ -100,7 +93,7 @@ type loadReport struct {
 // runLoadtest creates the rules, streams the ticks, then reads back every
 // user's alerts.
 func runLoadtest(ctx context.Context, o loadtestOpts, log *slog.Logger) (loadReport, error) {
-	api := newAPIClient(o.url, o.token, o.senders)
+	api := newAPIClient(o.url, o.senders)
 	rep := loadReport{users: o.users}
 	start := time.Now() // alerts detected from here on belong to this run
 
@@ -315,17 +308,16 @@ func fetchAlerts(ctx context.Context, api *apiClient, users int, since time.Time
 
 // apiClient calls the alert engine's HTTP API.
 type apiClient struct {
-	base, token string
-	http        *http.Client
+	base string
+	http *http.Client
 }
 
-func newAPIClient(base, token string, conns int) *apiClient {
+func newAPIClient(base string, conns int) *apiClient {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = conns // the default of 2 would reopen connections under load
 	return &apiClient{
-		base:  strings.TrimRight(base, "/"),
-		token: token,
-		http:  &http.Client{Transport: tr, Timeout: time.Minute}, // a stuck server fails the run
+		base: strings.TrimRight(base, "/"),
+		http: &http.Client{Transport: tr, Timeout: time.Minute}, // a stuck server fails the run
 	}
 }
 
@@ -345,7 +337,6 @@ func (c *apiClient) do(ctx context.Context, method, path string, body any, want 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.token)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

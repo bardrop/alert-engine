@@ -1,7 +1,6 @@
 package web
 
 import (
-	"crypto/subtle"
 	"log/slog"
 	"net/http"
 	"time"
@@ -49,19 +48,6 @@ func RequestLog(log *slog.Logger) gin.HandlerFunc {
 func BodyLimit(n int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, n)
-		c.Next()
-	}
-}
-
-// BearerAuth requires "Authorization: Bearer <token>". An empty token rejects everyone.
-func BearerAuth(token string) gin.HandlerFunc {
-	want := []byte("Bearer " + token)
-	return func(c *gin.Context) {
-		got := []byte(c.GetHeader("Authorization"))
-		if token == "" || subtle.ConstantTimeCompare(got, want) != 1 {
-			Error(c, http.StatusUnauthorized, "missing or wrong token: send the header Authorization: Bearer <token>")
-			return
-		}
 		c.Next()
 	}
 }

@@ -185,12 +185,12 @@ As in the task README:
 - `POST/GET /users/{id}/rules`, `DELETE /users/{id}/rules/{rule_id}`
 - `GET /users/{id}/alerts?since=` (by `detected_at`, oldest first)
 - `GET .../backtest?days=`
-- `POST /eval/ticks` (Bearer token)
+- `POST /eval/ticks` (public, as the task asks)
 - `GET /quotes?symbols=` (latest prices, for the page)
 
 Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` describes every endpoint and the rule schema, for people and AI agents. `GET /healthz` is used by Fly.
 
-Middleware, in order: recover (JSON 500), slog request log, request body limit. Bearer auth on `/eval` only.
+Middleware, in order: recover (JSON 500), slog request log, request body limit. No auth: the task asks for public endpoints.
 
 ## 14. Code layout
 

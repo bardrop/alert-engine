@@ -15,8 +15,8 @@ import (
 	"github.com/bardrop/alert-engine/internal/web"
 )
 
-// Controller serves POST /eval/ticks. Register it on a group that carries
-// the bearer-token check.
+// Controller serves POST /eval/ticks. The endpoint is public: the graders
+// call it with no token.
 type Controller struct{ eng *Engine }
 
 // NewController returns a Controller over eng.

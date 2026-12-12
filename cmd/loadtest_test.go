@@ -125,7 +125,7 @@ func TestLoadtestEndToEnd(t *testing.T) {
 	router := web.NewRouter(log)
 	rule.NewController(rule.NewService(rule.NewRepository(conn), eng)).Register(&router.RouterGroup)
 	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
-	engine.NewController(eng).Register(router.Group("/eval", web.BearerAuth("secret")))
+	engine.NewController(eng).Register(router.Group("/eval"))
 	srv := httptest.NewServer(router)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -140,7 +140,7 @@ func TestLoadtestEndToEnd(t *testing.T) {
 		_ = conn.Close()
 	})
 
-	o := loadtestOpts{url: srv.URL, token: "secret", users: 5, rules: 40, symbols: 20, ticks: 2000, batch: 50, senders: 4, seed: 1}
+	o := loadtestOpts{url: srv.URL, users: 5, rules: 40, symbols: 20, ticks: 2000, batch: 50, senders: 4, seed: 1}
 	rep, err := runLoadtest(ctx, o, log)
 	if err != nil {
 		t.Fatal(err)

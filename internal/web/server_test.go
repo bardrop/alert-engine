@@ -33,34 +33,6 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func TestBearerAuth(t *testing.T) {
-	r := newTestRouter()
-	r.Group("/eval", BearerAuth("secret")).POST("/ticks", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"accepted": 0})
-	})
-
-	cases := []struct {
-		name, auth string
-		want       int
-	}{
-		{"no header", "", http.StatusUnauthorized},
-		{"wrong token", "Bearer nope", http.StatusUnauthorized},
-		{"wrong scheme", "Basic secret", http.StatusUnauthorized},
-		{"right token", "Bearer secret", http.StatusOK},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			w := serve(r, http.MethodPost, "/eval/ticks", tc.auth)
-			if w.Code != tc.want {
-				t.Fatalf("status = %d, want %d (%s)", w.Code, tc.want, w.Body.String())
-			}
-			if tc.want == http.StatusUnauthorized && !strings.Contains(w.Body.String(), `"error":`) {
-				t.Fatalf("401 body has no error reason: %s", w.Body.String())
-			}
-		})
-	}
-}
-
 func TestRecoverReturnsJSON500(t *testing.T) {
 	r := newTestRouter()
 	r.GET("/boom", func(*gin.Context) { panic("boom") })

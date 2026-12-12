@@ -304,11 +304,6 @@
     "operationId": "evalTicks",
     "summary": "Feed your own ticks into the engine",
     "description": "Ticks go through the same path as live ticks: candles, indicators, rule checks and alerts. Symbols must start with `EVAL:`. A request is all or nothing: on 400 no tick from it is applied. Each symbol's ticks must be in time order, within and across requests. The response comes after the ticks and their alerts are stored.",
-    "security": [
-     {
-      "evalToken": []
-     }
-    ],
     "requestBody": {
      "required": true,
      "content": {
@@ -352,16 +347,6 @@
      },
      "400": {
       "description": "A tick is malformed or out of order, e.g. `ticks[3]: EVAL:A timestamp 2026-12-12T15:00:00.100Z is before the previous tick (...)`",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong bearer token",
       "content": {
        "application/json": {
         "schema": {
@@ -480,13 +465,6 @@
   }
  },
  "components": {
-  "securitySchemes": {
-   "evalToken": {
-    "type": "http",
-    "scheme": "bearer",
-    "description": "The EVAL_TOKEN the engine was started with."
-   }
-  },
   "parameters": {
    "UserID": {
     "name": "user_id",
@@ -765,7 +743,7 @@
      },
      "output": {
       "type": "string",
-      "description": "For indicators with several outputs: macd (macd, macd_signal, macd_hist), bbands (upper_band, middle_band, lower_band). Default: the main one."
+      "description": "For indicators with several lines, the line's key in the API response: macd, macd_signal, macd_hist for macd; upper_band, middle_band, lower_band for bbands. Without it, the first line (macd, upper_band). An unknown output is a 400."
      }
     },
     "additionalProperties": {

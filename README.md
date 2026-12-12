@@ -11,7 +11,6 @@ Go 1.26+. No CGO: SQLite is the pure-Go `modernc.org/sqlite`.
 
 ```sh
 export TWELVEDATA_API_KEY=...   # REST + WebSocket key
-export EVAL_TOKEN=...           # bearer token for POST /eval/ticks
 go run . serve                  # or `make run`, which reads .env
 ```
 
@@ -20,13 +19,12 @@ go run . serve                  # or `make run`, which reads .env
 | `PORT` | `8080` | HTTP port |
 | `DB_PATH` | `data/engine.db` | SQLite file (WAL) |
 | `TWELVEDATA_API_KEY` | none | without it: no live feed, no daily or news data; `/eval/ticks` still works |
-| `EVAL_TOKEN` | none | without it: `/eval/ticks` refuses every request |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ```sh
 make test     # go test -race ./...
 make lint     # gofmt + golangci-lint (default settings)
-go run . loadtest --url http://localhost:8080 --token "$EVAL_TOKEN"   # level 5 numbers
+go run . loadtest --url http://localhost:8080   # level 5 numbers
 python3 evals/run_evals.py --url http://localhost:8080                 # public evals (task repo)
 fly deploy    # one machine, a volume at /data, restart policy "always"
 ```
@@ -62,7 +60,7 @@ Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart
 - **Fixed IDs.** `alert_id` is `<rule_id>:<symbol>:<fire_count>` on the stream, `<rule_id>:<symbol>:<candle date>` for daily rules and `<rule_id>:<symbol>:news:<release id>` for news rules. It is the table's primary key, so a firing cannot be stored twice.
 - **One transaction.** Alerts are written in the same SQLite transaction as the state that produced them (WAL, `synchronous=FULL`). After a crash, either both are on disk or neither is.
 - **Fail-stop.** If a commit fails, the process exits and restarts from the last commit, so memory never runs ahead of disk.
-- **Acknowledge after commit.** `/eval/ticks` replies only after its ticks and alerts are stored. A request is all or nothing.
+- **Acknowledge after commit.** `/eval/ticks` replies only after its ticks and alerts are stored. A request is all or nothing. The endpoint is public, as the task asks.
 - **Deleted rules stay silent.** The stream loop removes a rule in order with ticks. The daily and news workers check inside their transaction that the rule still exists.
 
 ## How credits are spent
