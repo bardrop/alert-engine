@@ -27,9 +27,10 @@ func TestQuotesEndpoint(t *testing.T) {
 		code        int
 		body        string // the whole body, or a part of an error
 	}{
-		{"known and unknown", "symbols=EVAL:A,NOPE", 200, `{"quotes":[{"symbol":"EVAL:A","price":1.5,"as_of":"2026-12-12T15:00:00.000Z"}]}`},
-		{"repeats and blanks", "symbols=EVAL:A,,%20EVAL:A%20,", 200, `{"quotes":[{"symbol":"EVAL:A","price":1.5,"as_of":"2026-12-12T15:00:00.000Z"}]}`},
-		{"none known", "symbols=NOPE", 200, `{"quotes":[]}`},
+		{"known and unknown", "symbols=EVAL:A,NOPE", 200, `{"quotes":[{"symbol":"EVAL:A","price":1.5,"as_of":"2026-12-12T15:00:00.000Z"}],` +
+			`"missing":[{"symbol":"NOPE","reason":"refused by Twelve Data: **symbol** not found"}]}`},
+		{"repeats and blanks", "symbols=EVAL:A,,%20EVAL:A%20,", 200, `{"quotes":[{"symbol":"EVAL:A","price":1.5,"as_of":"2026-12-12T15:00:00.000Z"}],"missing":[]}`},
+		{"none known", "symbols=EVAL:B", 200, `{"quotes":[],"missing":[{"symbol":"EVAL:B","reason":"no tick yet; EVAL: symbols get prices only from POST /eval/ticks"}]}`},
 		{"missing", "", 400, "list 1 to 20 symbols"},
 		{"too many", "symbols=" + manySymbols(21), 400, "list 1 to 20 symbols"},
 		{"space inside", "symbols=AA%20PL", 400, `AA PL\" is not a symbol`},

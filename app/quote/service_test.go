@@ -61,15 +61,20 @@ func same(a, b []Quote) bool {
 	})
 }
 
+const (
+	busy    = "market data did not answer within 3s; retry in a few seconds"
+	notHere = `refused by Twelve Data: **symbol** not found`
+)
+
 func TestFreshLiveTickNeedsNoAPICall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tick := time.Now().Add(-time.Minute)
 		src := &fakeSource{}
 		s := NewService(fakeLive{"BTC/USD": {Price: 90000, AsOf: tick}}, src)
 
-		got := s.Quotes(t.Context(), []string{"BTC/USD"})
-		if want := []Quote{{"BTC/USD", 90000, tick}}; !same(got, want) {
-			t.Errorf("Quotes = %v, want %v", got, want)
+		got, missing := s.Quotes(t.Context(), []string{"BTC/USD"})
+		if want := []Quote{{"BTC/USD", 90000, tick}}; !same(got, want) || len(missing) != 0 {
+			t.Errorf("Quotes = %v %v, want %v and none missing", got, missing, want)
 		}
 		if asked := src.asked(); len(asked) != 0 {
 			t.Errorf("asked the API for %v, want no call", asked)
@@ -82,7 +87,7 @@ func TestOldOrMissingTickAsksTheAPIInOrder(t *testing.T) {
 		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45, "MSFT": 412.1}}
 		s := NewService(fakeLive{"AAPL": {Price: 330, AsOf: time.Now().Add(-fresh)}}, src)
 
-		got := s.Quotes(t.Context(), []string{"MSFT", "AAPL"})
+		got, _ := s.Quotes(t.Context(), []string{"MSFT", "AAPL"})
 		want := []Quote{{"MSFT", 412.1, time.Now()}, {"AAPL", 338.45, time.Now()}}
 		if !same(got, want) {
 			t.Errorf("Quotes = %v, want %v", got, want)
@@ -100,9 +105,13 @@ func TestAPIFailureFallsBackToTheOldTick(t *testing.T) {
 		src := &fakeSource{errs: map[string]error{"AAPL": down, "MSFT": down}}
 		s := NewService(fakeLive{"AAPL": {Price: 330, AsOf: old}}, src)
 
-		got := s.Quotes(t.Context(), []string{"AAPL", "MSFT"})
+		got, missing := s.Quotes(t.Context(), []string{"AAPL", "MSFT"})
 		if want := []Quote{{"AAPL", 330, old}}; !same(got, want) {
-			t.Errorf("Quotes = %v, want %v: the old tick beats nothing, and MSFT has no price", got, want)
+			t.Errorf("Quotes = %v, want %v: the old tick beats nothing", got, want)
+		}
+		want := []Miss{{"MSFT", "market data failed: connection refused; retry in a few seconds"}}
+		if !slices.Equal(missing, want) {
+			t.Errorf("missing = %v, want %v", missing, want)
 		}
 	})
 }
@@ -114,9 +123,13 @@ func TestEvalSymbolUsesOnlyItsTick(t *testing.T) {
 		src := &fakeSource{}
 		s := NewService(fakeLive{"EVAL:A": {Price: 101, AsOf: old}}, src)
 
-		got := s.Quotes(t.Context(), []string{"EVAL:A", "EVAL:B"})
+		got, missing := s.Quotes(t.Context(), []string{"EVAL:A", "EVAL:B"})
 		if want := []Quote{{"EVAL:A", 101, old}}; !same(got, want) {
 			t.Errorf("Quotes = %v, want %v", got, want)
+		}
+		want := []Miss{{"EVAL:B", "no tick yet; EVAL: symbols get prices only from POST /eval/ticks"}}
+		if !slices.Equal(missing, want) {
+			t.Errorf("missing = %v, want %v", missing, want)
 		}
 		if asked := src.asked(); len(asked) != 0 {
 			t.Errorf("asked the API for %v, want no call", asked)
@@ -129,9 +142,13 @@ func TestUnknownSymbolIsNotAskedForAgainForAWhile(t *testing.T) {
 		src := &fakeSource{}
 		s := NewService(fakeLive{}, src)
 
-		for range 3 {
-			if got := s.Quotes(t.Context(), []string{"NOPE"}); len(got) != 0 {
-				t.Fatalf("Quotes = %v, want none", got)
+		reasons := []string{notHere}
+		for range 2 {
+			reasons = append(reasons, "refused by Twelve Data at 2000-01-01T00:00:00Z: **symbol** not found; not asked again before 2000-01-01T00:10:00Z")
+		}
+		for _, want := range reasons {
+			if got, missing := s.Quotes(t.Context(), []string{"NOPE"}); len(got) != 0 || !slices.Equal(missing, []Miss{{"NOPE", want}}) {
+				t.Fatalf("Quotes = %v %v, want none and NOPE missing: %q", got, missing, want)
 			}
 		}
 		if asked := src.asked(); len(asked) != 1 {
@@ -158,7 +175,7 @@ func TestCanceledCallerDoesNotFailTheSharedAsk(t *testing.T) {
 		var got []Quote
 		done := make(chan struct{})
 		go func() {
-			got = s.Quotes(t.Context(), []string{"AAPL"})
+			got, _ = s.Quotes(t.Context(), []string{"AAPL"})
 			close(done)
 		}()
 		synctest.Wait() // the second caller waits on the same ask
@@ -198,10 +215,13 @@ func TestGoneCallerStartsNoAsk(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		s.Quotes(ctx, []string{"AAPL"})
+		_, missing := s.Quotes(ctx, []string{"AAPL"})
 		synctest.Wait() // an ask, if one started, has run
 		if asked := src.asked(); len(asked) != 0 {
 			t.Errorf("asked the API for %v, want no call", asked)
+		}
+		if want := []Miss{{"AAPL", busy}}; !slices.Equal(missing, want) {
+			t.Errorf("missing = %v, want %v", missing, want)
 		}
 	})
 }
@@ -211,11 +231,39 @@ func TestSlowAPIDoesNotHoldThePage(t *testing.T) {
 		start := time.Now()
 		s := NewService(fakeLive{}, &fakeSource{delay: time.Hour})
 
-		if got := s.Quotes(t.Context(), []string{"AAPL", "MSFT"}); len(got) != 0 {
-			t.Errorf("Quotes = %v, want none", got)
+		got, missing := s.Quotes(t.Context(), []string{"AAPL", "MSFT"})
+		if want := []Miss{{"AAPL", busy}, {"MSFT", busy}}; len(got) != 0 || !slices.Equal(missing, want) {
+			t.Errorf("Quotes = %v %v, want none and %v", got, missing, want)
 		}
 		if waited := time.Since(start); waited != askTimeout {
 			t.Errorf("waited %v, want %v", waited, askTimeout)
+		}
+	})
+}
+
+// Every symbol without a price is listed, in the order asked, with why.
+func TestEverySymbolWithoutAPriceSaysWhy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limited := &market.APIError{Code: 429, Message: "You have run out of API credits for the current minute"}
+		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45}, errs: map[string]error{"MSFT": limited}}
+		s := NewService(fakeLive{}, src)
+
+		got, missing := s.Quotes(t.Context(), []string{"NOPE", "AAPL", "EVAL:B", "MSFT"})
+		if want := []Quote{{"AAPL", 338.45, time.Now()}}; !same(got, want) {
+			t.Errorf("Quotes = %v, want %v", got, want)
+		}
+		want := []Miss{
+			{"NOPE", notHere},
+			{"EVAL:B", "no tick yet; EVAL: symbols get prices only from POST /eval/ticks"},
+			{"MSFT", "market data failed: You have run out of API credits for the current minute; retry in a few seconds"},
+		}
+		if !slices.Equal(missing, want) {
+			t.Errorf("missing = %v\nwant %v", missing, want)
+		}
+		// A 429 may pass on a retry, so it is not remembered like a refusal.
+		s.Quotes(t.Context(), []string{"MSFT"})
+		if asked := src.asked(); !slices.Equal(asked, []string{"AAPL", "MSFT", "MSFT", "NOPE"}) {
+			t.Errorf("asked the API for %v, want MSFT twice", asked)
 		}
 	})
 }

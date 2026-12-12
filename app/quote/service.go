@@ -3,6 +3,8 @@ package quote
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -46,87 +48,140 @@ type Service struct {
 	asks singleflight.Group // one API call per symbol at a time
 
 	mu     sync.Mutex
-	misses map[string]time.Time // symbol: when the API said it does not know it
+	misses map[string]refusal // symbols the API refused lately
+}
+
+// refusal is when the API refused a symbol, and its reason.
+type refusal struct {
+	at     time.Time
+	reason string
 }
 
 // NewService returns a Service.
 func NewService(live Live, src Source) *Service {
-	return &Service{live: live, src: src, misses: map[string]time.Time{}}
+	return &Service{live: live, src: src, misses: map[string]refusal{}}
 }
 
+// Miss is a symbol with no price, and why.
+type Miss struct {
+	Symbol string
+	Reason string
+}
+
+var (
+	errNoEvalTick = errors.New("no tick yet; EVAL: symbols get prices only from POST /eval/ticks")
+	errNoAnswer   = fmt.Errorf("market data did not answer within %v; retry in a few seconds", askTimeout)
+)
+
 // Quotes returns the latest price of each symbol it can find, in the order
-// given, within askTimeout. A symbol with no price is left out.
-func (s *Service) Quotes(ctx context.Context, symbols []string) []Quote {
+// given, within askTimeout, and each symbol it cannot, with why.
+func (s *Service) Quotes(ctx context.Context, symbols []string) ([]Quote, []Miss) {
 	ctx, cancel := context.WithTimeout(ctx, askTimeout)
 	defer cancel()
-	found := make([]*Quote, len(symbols))
+	found := make([]Quote, len(symbols))
+	why := make([]error, len(symbols))
 	var g errgroup.Group
 	g.SetLimit(asksAtATime)
 	for i, symbol := range symbols {
 		g.Go(func() error {
-			if q, ok := s.quote(ctx, symbol); ok {
-				found[i] = &q
-			}
+			found[i], why[i] = s.quote(ctx, symbol)
 			return nil
 		})
 	}
-	_ = g.Wait() // quote reports no errors: a symbol without a price is left out
+	_ = g.Wait() // a symbol's failure is its own: it goes in why
 	quotes := make([]Quote, 0, len(symbols))
-	for _, q := range found {
-		if q != nil {
-			quotes = append(quotes, *q)
+	var missing []Miss
+	for i, q := range found {
+		if why[i] != nil {
+			missing = append(missing, Miss{symbols[i], why[i].Error()})
+			continue
 		}
+		quotes = append(quotes, q)
 	}
-	return quotes
+	return quotes, missing
 }
 
 // quote returns the fresh live tick, else the API's price, else an old live
-// tick: an old price beats none. An EVAL: symbol has no API data, so only its
-// tick counts. A caller that has left starts no ask: it would spend a credit
-// for no one.
-func (s *Service) quote(ctx context.Context, symbol string) (Quote, bool) {
+// tick: an old price beats none. The error says why there is no price.
+func (s *Service) quote(ctx context.Context, symbol string) (Quote, error) {
 	price, at, live := s.live.LastPrice(symbol)
 	if live && time.Since(at) < fresh {
-		return Quote{symbol, price, at}, true
+		return Quote{symbol, price, at}, nil
 	}
-	if ctx.Err() == nil && !strings.HasPrefix(symbol, engine.EvalPrefix) && !s.missed(symbol) {
-		// Callers of the symbol share the ask, so it runs on its own context:
-		// a caller that leaves does not fail the others.
-		ask := s.asks.DoChan(symbol, func() (any, error) {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), askTimeout)
-			defer cancel()
-			p, asOf, err := s.src.Price(ctx, symbol)
-			if market.Rejected(err) {
-				s.miss(symbol)
-			}
-			return Quote{symbol, p, asOf}, err
-		})
-		select {
-		case res := <-ask:
-			if res.Err == nil {
-				return res.Val.(Quote), true
-			}
-		case <-ctx.Done():
+	q, err := s.ask(ctx, symbol)
+	if err != nil && live {
+		return Quote{symbol, price, at}, nil
+	}
+	return q, err
+}
+
+// ask gets the API's price, or says why there is none. An EVAL: symbol has
+// no API data. A caller that has left starts no ask: it would spend a credit
+// for no one.
+func (s *Service) ask(ctx context.Context, symbol string) (Quote, error) {
+	if strings.HasPrefix(symbol, engine.EvalPrefix) {
+		return Quote{}, errNoEvalTick
+	}
+	if r, ok := s.refused(symbol); ok {
+		return Quote{}, fmt.Errorf("refused by Twelve Data at %s: %s; not asked again before %s",
+			r.at.UTC().Format(time.RFC3339), r.reason, r.at.Add(missTTL).UTC().Format(time.RFC3339))
+	}
+	if ctx.Err() != nil {
+		return Quote{}, errNoAnswer
+	}
+	// Callers of the symbol share the ask, so it runs on its own context:
+	// a caller that leaves does not fail the others.
+	ask := s.asks.DoChan(symbol, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), askTimeout)
+		defer cancel()
+		p, asOf, err := s.src.Price(ctx, symbol)
+		if market.Rejected(err) {
+			s.miss(symbol, apiMessage(err))
 		}
+		return Quote{symbol, p, asOf}, err
+	})
+	select {
+	case res := <-ask:
+		switch {
+		case res.Err == nil:
+			return res.Val.(Quote), nil
+		case errors.Is(res.Err, context.DeadlineExceeded): // the ask's own time ran out
+			return Quote{}, errNoAnswer
+		case market.Rejected(res.Err):
+			return Quote{}, fmt.Errorf("refused by Twelve Data: %s", apiMessage(res.Err))
+		default:
+			return Quote{}, fmt.Errorf("market data failed: %s; retry in a few seconds", apiMessage(res.Err))
+		}
+	case <-ctx.Done():
+		return Quote{}, errNoAnswer
 	}
-	return Quote{symbol, price, at}, live
 }
 
-func (s *Service) missed(symbol string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	at, ok := s.misses[symbol]
-	return ok && time.Since(at) < missTTL
+// apiMessage is Twelve Data's own reason for err, when it gave one.
+func apiMessage(err error) string {
+	if apiErr, ok := errors.AsType[*market.APIError](err); ok {
+		return apiErr.Message
+	}
+	return err.Error()
 }
 
-// miss remembers that the API rejected symbol, and forgets expired misses.
-func (s *Service) miss(symbol string) {
+// refused returns the API's refusal of symbol, if it is recent.
+func (s *Service) refused(symbol string) (refusal, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for sym, at := range s.misses {
-		if time.Since(at) >= missTTL {
+	r, ok := s.misses[symbol]
+	return r, ok && time.Since(r.at) < missTTL
+}
+
+// miss remembers that the API refused symbol, and why, and forgets expired
+// misses.
+func (s *Service) miss(symbol, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sym, r := range s.misses {
+		if time.Since(r.at) >= missTTL {
 			delete(s.misses, sym)
 		}
 	}
-	s.misses[symbol] = time.Now()
+	s.misses[symbol] = refusal{time.Now(), reason}
 }

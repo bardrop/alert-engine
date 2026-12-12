@@ -34,18 +34,31 @@ type quoteJSON struct {
 	AsOf   string  `json:"as_of"`
 }
 
+type missJSON struct {
+	Symbol string `json:"symbol"`
+	Reason string `json:"reason"`
+}
+
+// list answers every symbol asked: its price in quotes, or why it has none in
+// missing.
 func (c *Controller) list(ctx *gin.Context) {
 	symbols, err := parseSymbols(ctx.Query("symbols"))
 	if err != nil {
 		web.Error(ctx, http.StatusBadRequest, "%v", err)
 		return
 	}
-	quotes := c.svc.Quotes(ctx.Request.Context(), symbols)
-	out := make([]quoteJSON, len(quotes))
+	quotes, missing := c.svc.Quotes(ctx.Request.Context(), symbols)
+	out := struct {
+		Quotes  []quoteJSON `json:"quotes"`
+		Missing []missJSON  `json:"missing"`
+	}{make([]quoteJSON, len(quotes)), make([]missJSON, len(missing))}
 	for i, q := range quotes {
-		out[i] = quoteJSON{Symbol: q.Symbol, Price: q.Price, AsOf: web.FormatTime(q.AsOf)}
+		out.Quotes[i] = quoteJSON{Symbol: q.Symbol, Price: q.Price, AsOf: web.FormatTime(q.AsOf)}
 	}
-	ctx.JSON(http.StatusOK, gin.H{"quotes": out})
+	for i, m := range missing {
+		out.Missing[i] = missJSON(m)
+	}
+	ctx.JSON(http.StatusOK, out)
 }
 
 // parseSymbols reads "AAPL,EUR/USD": blanks and repeats are dropped.
