@@ -17,6 +17,7 @@ import (
 	"github.com/bardrop/alert-engine/app/daily"
 	"github.com/bardrop/alert-engine/app/engine"
 	"github.com/bardrop/alert-engine/app/market"
+	"github.com/bardrop/alert-engine/app/news"
 	"github.com/bardrop/alert-engine/app/quote"
 	"github.com/bardrop/alert-engine/app/rule"
 	"github.com/bardrop/alert-engine/app/ui"
@@ -30,6 +31,7 @@ const (
 	warmUpCredits   = 140 // indicator history for new live rules
 	dailyCredits    = 140 // the daily worker
 	backtestCredits = 140 // backtests
+	newsCredits     = 140 // the news worker's polls
 	quoteCredits    = 40  // latest prices on the page
 )
 
@@ -64,6 +66,7 @@ func serve(ctx context.Context, cfg config) error {
 	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(warmUpCredits), log)
 	backtests := market.NewClient("", cfg.APIKey, market.NewLimiter(backtestCredits), log)
 	dailyData := market.NewClient("", cfg.APIKey, market.NewLimiter(dailyCredits), log)
+	newsData := market.NewClient("", cfg.APIKey, market.NewLimiter(newsCredits), log)
 	prices := market.NewClient("", cfg.APIKey, market.NewLimiter(quoteCredits), log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
@@ -74,7 +77,8 @@ func serve(ctx context.Context, cfg config) error {
 	}, log)
 	eng = engine.New(conn, stream, warmUps, log)
 	worker := daily.NewWorker(daily.NewService(dailyData), conn, log)
-	rules := rule.NewService(rule.NewRepository(conn), eng, worker)
+	newsWorker := news.NewWorker(newsData, conn, log)
+	rules := rule.NewService(rule.NewRepository(conn), eng, worker, newsWorker)
 	all, err := rules.All(ctx)
 	if err != nil {
 		return err
@@ -83,6 +87,9 @@ func serve(ctx context.Context, cfg config) error {
 		return err
 	}
 	if err := worker.Load(ctx, all); err != nil {
+		return err
+	}
+	if err := newsWorker.Load(ctx, all); err != nil {
 		return err
 	}
 
@@ -104,8 +111,9 @@ func serve(ctx context.Context, cfg config) error {
 	if cfg.APIKey != "" {
 		g.Go(func() error { return stream.Run(ctx) })
 		g.Go(func() error { return worker.Run(ctx) })
+		g.Go(func() error { return newsWorker.Run(ctx) })
 	} else {
-		log.Warn("TWELVEDATA_API_KEY is not set: no live feed or daily rules, only /eval/ticks")
+		log.Warn("TWELVEDATA_API_KEY is not set: no live feed, daily or news rules, only /eval/ticks")
 	}
 	g.Go(func() error {
 		log.Info("listening", "addr", srv.Addr)

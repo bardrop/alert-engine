@@ -162,6 +162,54 @@ func (c *Client) Price(ctx context.Context, symbol string) (float64, time.Time, 
 	return price, sent, nil
 }
 
+// Release is one press release.
+type Release struct {
+	ID    string
+	Time  time.Time // when it was released, UTC
+	Title string
+}
+
+// startDate is the layout of the start_date query param.
+const startDate = "2006-01-02T15:04:05"
+
+// PressReleases returns page (from 1) of up to n press releases of symbol
+// released at or after since, newest first: GET /press_releases. It is never
+// cached, because callers poll it for new releases. An item without an ID or
+// a readable time is skipped.
+func (c *Client) PressReleases(ctx context.Context, symbol string, since time.Time, page, n int) ([]Release, error) {
+	const path = "/press_releases"
+	body, _, err := c.request(ctx, path, url.Values{
+		"symbol":     {symbol},
+		"start_date": {since.UTC().Format(startDate)},
+		"timezone":   {"UTC"},
+		"outputsize": {strconv.Itoa(n)},
+		"page":       {strconv.Itoa(page)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Items []struct {
+			ID       string `json:"id"`
+			Datetime string `json:"datetime"`
+			Title    string `json:"title"`
+		} `json:"press_releases"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, wrap(path, symbol, fmt.Errorf("decode response: %w", err))
+	}
+	releases := make([]Release, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		t, err := time.Parse(time.RFC3339, it.Datetime)
+		if it.ID == "" || err != nil {
+			c.log.Warn("twelvedata: press release skipped", "symbol", symbol, "id", it.ID, "datetime", it.Datetime)
+			continue
+		}
+		releases = append(releases, Release{ID: it.ID, Time: t.UTC(), Title: it.Title})
+	}
+	return releases, nil
+}
+
 // row is one row of a time series or indicator response.
 type row struct {
 	datetime string         // as the API sent it
@@ -284,13 +332,25 @@ func number(v any) (float64, bool) {
 }
 
 // get returns the body of a successful GET path?q and the time its request was sent.
-// A fresh cached response costs nothing. Each request spends a credit; after a 429 it
-// marks the minute spent and retries, so Take waits for the next minute.
+// A fresh cached response costs nothing.
 func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, time.Time, error) {
 	key := path + "?" + q.Encode() // no API key: safe to log
 	if e, ok := c.lookup(key); ok {
 		return e.body, e.sent, nil
 	}
+	body, sent, err := c.request(ctx, path, q)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	c.store(key, entry{body: body, sent: sent})
+	return body, sent, nil
+}
+
+// request sends GET path?q, past the cache, and returns the body of a successful
+// response and the time the request was sent. Each request spends a credit; after a
+// 429 it marks the minute spent and retries, so Take waits for the next minute.
+func (c *Client) request(ctx context.Context, path string, q url.Values) ([]byte, time.Time, error) {
+	key := path + "?" + q.Encode() // no API key: safe to log
 	symbol := q.Get("symbol")
 	for attempt := 1; ; attempt++ {
 		if err := c.lim.Take(ctx); err != nil {
@@ -308,7 +368,6 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, ti
 		if err != nil {
 			return nil, time.Time{}, wrap(path, symbol, err)
 		}
-		c.store(key, entry{body: body, sent: sent})
 		return body, sent, nil
 	}
 }

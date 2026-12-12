@@ -313,6 +313,39 @@ func TestPriceErrors(t *testing.T) {
 	}
 }
 
+// press_releases_msft.json is a real response cut to three items, plus a
+// made-up last item whose time cannot be read.
+func TestPressReleases(t *testing.T) {
+	api := &fakeAPI{replies: []reply{fixture(t, "press_releases_msft.json")}}
+	c := newTestClient(t, 10, api)
+
+	got, err := c.PressReleases(t.Context(), "MSFT", at("2026-11-01T09:30:00Z"), 2, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Release{
+		{ID: "20261208EN14596", Time: at("2026-12-08T13:30:00Z"), Title: "How Hyperlink InfoSystem Helps Enterprises Reduce AWS and Azure Cloud Costs in 2027"},
+		{ID: "20261203FL11710", Time: at("2026-12-03T14:57:00Z"), Title: "Qtonic Quantum Corp Adds Retired General Who Helped Run the Pentagon's Networks, One Day After NSA Says Accelerate"},
+		{ID: "20261202NY10969", Time: at("2026-12-02T22:37:00Z"), Title: "Microsoft announces quarterly dividend"},
+	}
+	if !slices.EqualFunc(got, want, func(a, b Release) bool {
+		return a.ID == b.ID && a.Time.Equal(b.Time) && a.Time.Location() == time.UTC && a.Title == b.Title
+	}) {
+		t.Errorf("PressReleases = %+v\nwant %+v", got, want)
+	}
+	api.wantRequest(t, 0, "/press_releases", url.Values{
+		"symbol": {"MSFT"}, "start_date": {"2026-11-01T09:30:00"}, "timezone": {"UTC"},
+		"outputsize": {"10"}, "page": {"2"}, "apikey": {testKey},
+	})
+
+	if _, err := c.PressReleases(t.Context(), "MSFT", at("2026-11-01T09:30:00Z"), 2, 10); err != nil {
+		t.Fatal(err)
+	}
+	if n := api.count(); n != 2 {
+		t.Errorf("%d requests, want 2: press releases are polled, so never cached", n)
+	}
+}
+
 func TestFundamentalsRejectsBadEndpoint(t *testing.T) {
 	api := &fakeAPI{replies: []reply{fixture(t, "earnings_aapl.json")}}
 	c := newTestClient(t, 10, api)
