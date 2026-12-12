@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -38,10 +40,9 @@ type createRequest struct {
 
 // Create validates body and stores the rule. A bad body gives *ValidationError.
 func (s *Service) Create(ctx context.Context, userID string, body []byte) (Rule, error) {
-	var req createRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		return Rule{}, &ValidationError{fmt.Sprintf(
-			`body is not valid JSON (%v); send {"name": "...", "symbols": ["EUR/USD"], "condition": {...}}`, err)}
+	req, err := decode(body)
+	if err != nil {
+		return Rule{}, err
 	}
 	x, err := validate(req)
 	if err != nil {
@@ -57,6 +58,30 @@ func (s *Service) Create(ctx context.Context, userID string, body []byte) (Rule,
 		l.RuleAdded(x)
 	}
 	return x, nil
+}
+
+// example ends the error texts of a body that can't be read.
+const example = `send {"name": "...", "symbols": ["EUR/USD"], "condition": {...}}`
+
+// decode reads a create body: one JSON object with no fields beyond
+// createRequest's, so a misspelt field is refused rather than ignored.
+func decode(body []byte) (createRequest, error) {
+	var req createRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return req, &ValidationError{"body is empty; " + example}
+		}
+		if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+			return req, &ValidationError{fmt.Sprintf("unknown field %s; send only name, symbols and condition", field)}
+		}
+		return req, &ValidationError{fmt.Sprintf("body is not valid JSON (%v); %s", err, example)}
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return req, &ValidationError{"body has data after the JSON object; " + example}
+	}
+	return req, nil
 }
 
 func validate(req createRequest) (Rule, error) {

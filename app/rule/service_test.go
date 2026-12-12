@@ -60,3 +60,36 @@ func TestServiceErrors(t *testing.T) {
 		t.Fatalf("delete error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestCreateBodyErrors(t *testing.T) {
+	const cond = `"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}`
+	const example = `send {"name": "...", "symbols": ["EUR/USD"], "condition": {...}}`
+	tests := []struct {
+		name, body, want string
+	}{
+		{"unknown field", `{"name":"x","symbols":["AAPL"],` + cond + `,"cooldown":60}`,
+			`unknown field "cooldown"; send only name, symbols and condition`},
+		{"symbol instead of symbols", `{"name":"x","symbol":"AAPL",` + cond + `}`,
+			`unknown field "symbol"; send only name, symbols and condition`},
+		{"a second object", `{"name":"x","symbols":["AAPL"],` + cond + `} {"name":"y"}`,
+			`body has data after the JSON object; ` + example},
+		{"junk after the object", `{"name":"x","symbols":["AAPL"],` + cond + `} x`,
+			`body has data after the JSON object; ` + example},
+		{"empty", ``, `body is empty; ` + example},
+		{"cut short", `{"name": `, `body is not valid JSON (unexpected EOF); ` + example},
+	}
+	_, svc := newTestAPI(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := svc.Create(context.Background(), "u1", []byte(tt.body))
+			var verr *ValidationError
+			if !errors.As(err, &verr) || verr.Reason != tt.want {
+				t.Fatalf("error = %v\nwant %s", err, tt.want)
+			}
+		})
+	}
+	// Space after the object is fine.
+	if _, err := svc.Create(context.Background(), "u1", []byte(`{"name":"x","symbols":["AAPL"],`+cond+"}\n \t")); err != nil {
+		t.Fatalf("trailing space: %v", err)
+	}
+}
