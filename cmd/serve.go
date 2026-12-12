@@ -72,11 +72,11 @@ func serve(ctx context.Context, cfg config) error {
 	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits), log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
-	// the callback closes over eng, which is set right after.
+	// the callbacks close over eng, which is set right after.
 	var eng *engine.Engine
 	stream := market.NewStream(cfg.WSURL, cfg.APIKey, func(symbol string, price float64, minute, at time.Time) {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: at, Minute: minute})
-	}, log)
+	}, func(symbol, reason string) { eng.FeedStatus(symbol, reason) }, log)
 	eng = engine.New(conn, stream, warmUps, log)
 	worker := daily.NewWorker(daily.NewService(dailyData), conn, log)
 	newsWorker := news.NewWorker(newsData, conn, log)

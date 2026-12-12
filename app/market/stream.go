@@ -24,6 +24,7 @@ type Stream struct {
 	url         string
 	apiKey      string
 	onTick      func(symbol string, price float64, minute, at time.Time)
+	onStatus    func(symbol, reason string)
 	log         *slog.Logger
 	readTimeout time.Duration // no message for this long: reconnect
 	heartbeat   time.Duration
@@ -35,13 +36,22 @@ type Stream struct {
 }
 
 // NewStream returns a Stream on url that calls onTick for every price event,
-// with the minute the price belongs to and the time it arrived. url "" means
-// wss://ws.twelvedata.com/v1/quotes/price.
-func NewStream(url, apiKey string, onTick func(symbol string, price float64, minute, at time.Time), log *slog.Logger) *Stream {
+// with the minute the price belongs to and the time it arrived, and onStatus
+// for every symbol the feed takes (reason "") or refuses. url "" means
+// wss://ws.twelvedata.com/v1/quotes/price. A nil func is skipped.
+func NewStream(url, apiKey string, onTick func(symbol string, price float64, minute, at time.Time),
+	onStatus func(symbol, reason string), log *slog.Logger) *Stream {
+	if onTick == nil {
+		onTick = func(string, float64, time.Time, time.Time) {}
+	}
+	if onStatus == nil {
+		onStatus = func(string, string) {}
+	}
 	return &Stream{
 		url:         cmp.Or(url, streamURL),
 		apiKey:      apiKey,
 		onTick:      onTick,
+		onStatus:    onStatus,
 		log:         log,
 		readTimeout: 20 * time.Second,
 		heartbeat:   10 * time.Second,
@@ -178,11 +188,20 @@ type message struct {
 	Price     float64 `json:"price"`
 	Timestamp int64   `json:"timestamp"` // unix seconds: the minute the price belongs to
 	Status    string  `json:"status"`
-	Fails     []struct {
+	Success   []struct {
+		Symbol string `json:"symbol"`
+	} `json:"success"`
+	Fails []struct {
 		Symbol string `json:"symbol"`
 	} `json:"fails"`
 	Messages any `json:"messages"`
 }
+
+// refused is the reason given for a symbol the feed refused. Twelve Data
+// names the symbol only, without a cause.
+const refused = "Twelve Data's price stream refused this symbol, so its rules get no live prices; " +
+	"it is asked again whenever the stream reconnects"
+
 
 // read delivers messages until a read fails or none arrives within
 // readTimeout (a silent connection is a dead one; heartbeats keep a live one
@@ -212,6 +231,12 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 				s.onTick(m.Symbol, m.Price, tickMinute(m.Timestamp, received), received.UTC())
 			}
 		case "subscribe-status":
+			for _, ok := range m.Success {
+				s.onStatus(ok.Symbol, "")
+			}
+			for _, f := range m.Fails {
+				s.onStatus(f.Symbol, refused)
+			}
 			if len(m.Fails) > 0 || m.Status != "ok" {
 				s.log.Warn("market stream: subscribe failed", "status", m.Status, "fails", m.Fails, "messages", m.Messages)
 			}

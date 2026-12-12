@@ -66,7 +66,7 @@ func TestStreamSubscribesDeliversAndReconnects(t *testing.T) {
 	ticks := make(chan got, 10)
 	s := NewStream("ws"+strings.TrimPrefix(srv.URL, "http"), "KEY", func(symbol string, price float64, minute, at time.Time) {
 		ticks <- got{symbol, price, minute, at}
-	}, slog.New(slog.DiscardHandler))
+	}, nil, slog.New(slog.DiscardHandler))
 	s.readTimeout = time.Second // a silent connection is dropped after 1 s
 	s.Subscribe("BTC/USD")
 
@@ -128,14 +128,14 @@ func TestTickMinute(t *testing.T) {
 }
 
 func TestRedactHidesKey(t *testing.T) {
-	s := NewStream("", "SECRETKEY", nil, slog.New(slog.DiscardHandler))
+	s := NewStream("", "SECRETKEY", nil, nil, slog.New(slog.DiscardHandler))
 	if got := s.redact(&testErr{"dial wss://x/?apikey=SECRETKEY failed"}); strings.Contains(got, "SECRETKEY") {
 		t.Fatalf("key leaked: %s", got)
 	}
 }
 
 func TestNewStreamDefaultURL(t *testing.T) {
-	if s := NewStream("", "KEY", nil, slog.New(slog.DiscardHandler)); s.url != "wss://ws.twelvedata.com/v1/quotes/price" {
+	if s := NewStream("", "KEY", nil, nil, slog.New(slog.DiscardHandler)); s.url != "wss://ws.twelvedata.com/v1/quotes/price" {
 		t.Fatalf("url = %q, want the Twelve Data stream", s.url)
 	}
 }
@@ -143,3 +143,55 @@ func TestNewStreamDefaultURL(t *testing.T) {
 type testErr struct{ s string }
 
 func (e *testErr) Error() string { return e.s }
+
+// The feed's subscribe-status says which symbols it took and which it
+// refused. Each one reaches onStatus, so a refusal is shown on the rules, not
+// only logged. Both messages are as Twelve Data sent them (checked
+// 2026-12-12): "warning" when some failed, "error" when all did.
+func TestStreamReportsSubscribeStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.CloseNow() }()
+		if _, _, err := c.Read(r.Context()); err != nil {
+			return
+		}
+		for _, m := range []string{
+			`{"event":"subscribe-status","status":"warning","success":[{"symbol":"BTC/USD","exchange":"Binance","type":"DIGITAL_CURRENCY"},{"symbol":"AAPL","exchange":"NASDAQ","type":"COMMON_STOCK"}],"fails":[{"symbol":"NOPEXYZ123"}]}`,
+			`{"event":"subscribe-status","status":"error","success":null,"fails":[{"symbol":"ZZZQQQ999"}]}`,
+		} {
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(m))
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	type status struct{ symbol, reason string }
+	statuses := make(chan status, 10)
+	s := NewStream("ws"+strings.TrimPrefix(srv.URL, "http"), "KEY", nil,
+		func(symbol, reason string) { statuses <- status{symbol, reason} }, slog.New(slog.DiscardHandler))
+	s.Subscribe("BTC/USD", "AAPL", "NOPEXYZ123", "ZZZQQQ999")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.Run(ctx) }()
+
+	got := map[string]string{}
+	for len(got) < 4 {
+		select {
+		case st := <-statuses:
+			got[st.symbol] = st.reason
+		case <-time.After(5 * time.Second):
+			t.Fatalf("statuses = %q, want all 4 symbols", got)
+		}
+	}
+	if got["BTC/USD"] != "" || got["AAPL"] != "" {
+		t.Errorf("taken symbols have reasons %q and %q, want none", got["BTC/USD"], got["AAPL"])
+	}
+	for _, symbol := range []string{"NOPEXYZ123", "ZZZQQQ999"} {
+		if !strings.Contains(got[symbol], "refused") {
+			t.Errorf("%s: reason %q, want a refusal", symbol, got[symbol])
+		}
+	}
+}
