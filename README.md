@@ -105,7 +105,7 @@ No answer is paid for twice. All budgets but the warm-ups share one cache:
 | Backtests | 140 | At most `symbols × (1 + indicators + endpoints)` per request, and at most 100 (else `400` with the count). Anything already in the shared cache or in flight is free. |
 | Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. `EVAL:` symbols never call the API: only their last tick counts. |
 
-On `429` the client marks the minute as spent and waits for the next minute before it retries (at most twice). It never retries right away.
+On `429` the client marks the minute as spent for every budget, because the credits belong to the whole key, and waits for the next minute before it retries (at most twice). It never retries right away.
 
 ## Level 5: load numbers
 
