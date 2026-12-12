@@ -22,6 +22,7 @@ const (
 	maxBatch       = 1000 // events applied per commit
 	warmUpsAtATime = 4    // concurrent warm-up fetches
 	maxWarmRetry   = 10 * time.Minute
+	maxWarmTries   = 8 // about 35 min of tries, as the wait doubles from 30 s up to maxWarmRetry
 )
 
 // History gives closed candles to warm up live symbols' indicators:
@@ -386,11 +387,12 @@ func (e *Engine) requestWarmUp(symbol, interval string) {
 }
 
 // warmUp fetches until it works, waiting longer after each failure. It stops
-// if the API refuses the request (such as an unknown symbol): asking again
-// gets the same answer.
+// if the API refuses the request (such as an unknown symbol), as asking again
+// gets the same answer, and after maxWarmTries, so a broken pair spends a
+// bounded number of credits.
 func (e *Engine) warmUp(symbol, interval string) {
 	wait := e.warmRetry
-	for {
+	for try := 1; ; try++ {
 		candles, err := e.fetchCandles(symbol, interval)
 		switch {
 		case err == nil:
@@ -398,8 +400,8 @@ func (e *Engine) warmUp(symbol, interval string) {
 			return
 		case e.warmCtx.Err() != nil:
 			return
-		case market.Rejected(err):
-			e.log.Warn("warm-up refused; indicators will warm from live candles", "symbol", symbol, "interval", interval, "err", err)
+		case market.Rejected(err), try == maxWarmTries:
+			e.log.Warn("warm-up gave up; indicators will warm from live candles", "symbol", symbol, "interval", interval, "tries", try, "err", err)
 			return
 		}
 		e.log.Warn("warm-up failed; trying again", "symbol", symbol, "interval", interval, "in", wait, "err", err)

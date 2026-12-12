@@ -472,3 +472,20 @@ func TestRefusedWarmUpIsNotRetried(t *testing.T) {
 		t.Fatalf("calls = %d, want 1", n)
 	}
 }
+
+// A warm-up that keeps failing gives up after maxWarmTries, so a broken pair
+// spends a bounded number of credits; its indicators warm from live candles.
+func TestWarmUpGivesUp(t *testing.T) {
+	h := newHarness(t)
+	h.eng.warmRetry = time.Millisecond
+	h.hist.busy = 1000
+	h.rule("u1", smaOn("BUSY"))
+	deadline := time.Now().Add(3 * time.Second)
+	for h.hist.callCount() < maxWarmTries && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(600 * time.Millisecond) // more tries would come within this
+	if n := h.hist.callCount(); n != maxWarmTries {
+		t.Fatalf("calls = %d, want %d", n, maxWarmTries)
+	}
+}
