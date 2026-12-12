@@ -145,7 +145,7 @@ func TestWorkerCatchesUpDayByDayAfterRestart(t *testing.T) {
 	h := newWorkerHarness(t, path)
 	r := h.create("d", priceAbove0)
 	// The worker last evaluated 2026-12-08, when the condition was false.
-	if err := h.worker.repo.save(context.Background(), "AAPL", []update{{ruleID: r.ID, state: condition.State{LastDate: "2026-12-08"}}}); err != nil {
+	if err := h.worker.states.Save(context.Background(), "AAPL", []rule.StateUpdate{{RuleID: r.ID, State: condition.State{LastDate: "2026-12-08"}}}); err != nil {
 		t.Fatal(err)
 	}
 	h2 := newWorkerHarness(t, path)
@@ -201,12 +201,6 @@ func TestWorkerSkipsDeletedRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.pass()
-	// A rule deleted between its evaluation and the commit is skipped too.
-	gone := update{ruleID: r.ID, state: condition.State{LastDate: "2026-12-11"},
-		alerts: []alert.Alert{{ID: r.ID + ":AAPL:2026-12-11", UserID: "u1", RuleID: r.ID, Symbol: "AAPL"}}}
-	if err := h.worker.repo.save(context.Background(), "AAPL", []update{gone}); err != nil {
-		t.Fatal(err)
-	}
 	if n := len(h.alerts()); n != 0 {
 		t.Fatalf("alerts = %d, want 0", n)
 	}

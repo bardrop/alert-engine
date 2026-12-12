@@ -3,8 +3,11 @@ package daily
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -42,11 +45,11 @@ const (
 // every rule over each new candle, oldest first, and stores the alerts with
 // the rule's state in one transaction, so each fires exactly once.
 type Worker struct {
-	svc  *Service
-	repo *repository
-	log  *slog.Logger
-	now  func() time.Time
-	wake chan struct{}
+	svc    *Service
+	states *rule.StateStore
+	log    *slog.Logger
+	now    func() time.Time
+	wake   chan struct{}
 
 	mu    sync.Mutex
 	rules map[string]rule.Rule // daily rules by ID
@@ -69,7 +72,7 @@ type symbolData struct {
 func NewWorker(svc *Service, db *sql.DB, log *slog.Logger) *Worker {
 	return &Worker{
 		svc:     svc,
-		repo:    newRepository(db),
+		states:  rule.NewStateStore(db),
 		log:     log,
 		now:     time.Now,
 		wake:    make(chan struct{}, 1),
@@ -81,7 +84,7 @@ func NewWorker(svc *Service, db *sql.DB, log *slog.Logger) *Worker {
 // Load indexes the daily rules among rules, with their stored state. Call it
 // before Run.
 func (w *Worker) Load(ctx context.Context, rules []rule.Rule) error {
-	states, err := w.repo.states(ctx)
+	stored, err := w.states.Load(ctx)
 	if err != nil {
 		return err
 	}
@@ -91,9 +94,15 @@ func (w *Worker) Load(ctx context.Context, rules []rule.Rule) error {
 		}
 		w.rules[r.ID] = r
 		for _, symbol := range r.Symbols {
-			if st, ok := states[pairKey{r.ID, symbol}]; ok {
-				w.entry(symbol).states[r.ID] = st
+			raw, ok := stored[rule.Pair{RuleID: r.ID, Symbol: symbol}]
+			if !ok {
+				continue
 			}
+			var st condition.State
+			if err := json.Unmarshal(raw, &st); err != nil {
+				return fmt.Errorf("rule_state %s/%s: %w", r.ID, symbol, err)
+			}
+			w.entry(symbol).states[r.ID] = st
 		}
 	}
 	return nil
@@ -195,7 +204,8 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 		}
 		e.data, e.fetched, e.due = d, now, nextClose(d, now)
 	}
-	var updates []update
+	var updates []rule.StateUpdate
+	next := map[string]condition.State{}
 	for _, r := range rules {
 		before := e.states[r.ID]
 		st := before
@@ -204,32 +214,31 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 		if st.LastDate == before.LastDate {
 			continue // no new candle for this rule
 		}
-		u := update{ruleID: r.ID, state: st}
+		u := rule.StateUpdate{RuleID: r.ID, State: st}
 		for _, h := range hits {
-			u.alerts = append(u.alerts, alert.Alert{
+			u.Alerts = append(u.Alerts, alert.Alert{
 				ID:          r.ID + ":" + symbol + ":" + h.Date,
 				UserID:      r.UserID,
 				RuleID:      r.ID,
 				Symbol:      symbol,
 				TriggeredAt: candleTime(h.Date),
 				DetectedAt:  now,
-				Values:      h.Values,
+				Values:      alert.Numbers(h.Values),
 			})
 		}
 		updates = append(updates, u)
+		next[r.ID] = st
 	}
 	if len(updates) == 0 {
 		return
 	}
-	if err := w.repo.save(ctx, symbol, updates); err != nil {
+	if err := w.states.Save(ctx, symbol, updates); err != nil {
 		if ctx.Err() == nil {
 			w.log.Error("daily alerts", "symbol", symbol, "error", err)
 		}
 		return // states stay as stored; the next pass tries again
 	}
-	for _, u := range updates {
-		e.states[u.ruleID] = u.state
-	}
+	maps.Copy(e.states, next)
 }
 
 // stale reports whether the symbol's data must be fetched: none yet, a new

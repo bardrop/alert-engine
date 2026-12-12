@@ -149,7 +149,7 @@ func TestEvalFiresOnce(t *testing.T) {
 		t.Fatalf("alerts = %d, want 1", len(as))
 	}
 	a := as[0]
-	if a.ID != r.ID+":EVAL:A:1" || a.RuleID != r.ID || a.Symbol != "EVAL:A" || !a.TriggeredAt.Equal(t0) || a.Values["price"] != 1 {
+	if a.ID != r.ID+":EVAL:A:1" || a.RuleID != r.ID || a.Symbol != "EVAL:A" || !a.TriggeredAt.Equal(t0) || a.Values["price"] != 1.0 {
 		t.Fatalf("alert = %+v", a)
 	}
 }

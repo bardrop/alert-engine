@@ -294,7 +294,7 @@ func (e *Engine) tick(t Tick, b *batch) {
 			Symbol:      s.name,
 			TriggeredAt: t.Time,
 			DetectedAt:  detected,
-			Values:      values,
+			Values:      alert.Numbers(values),
 		})
 	}
 }

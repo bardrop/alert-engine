@@ -26,12 +26,12 @@ func (c *Controller) Register(g *gin.RouterGroup) {
 }
 
 type alertJSON struct {
-	AlertID     string             `json:"alert_id"`
-	RuleID      string             `json:"rule_id"`
-	Symbol      string             `json:"symbol"`
-	TriggeredAt string             `json:"triggered_at"`
-	DetectedAt  string             `json:"detected_at"`
-	Values      map[string]float64 `json:"values"`
+	AlertID     string         `json:"alert_id"`
+	RuleID      string         `json:"rule_id"`
+	Symbol      string         `json:"symbol"`
+	TriggeredAt string         `json:"triggered_at"`
+	DetectedAt  string         `json:"detected_at"`
+	Values      map[string]any `json:"values"`
 }
 
 func (c *Controller) list(ctx *gin.Context) {

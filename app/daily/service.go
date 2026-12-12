@@ -56,6 +56,9 @@ func NewService(src Source) *Service { return &Service{src: src} }
 // candles. The day before the window only sets the starting state (a cross
 // needs a previous day; a condition already true does not fire on day 1).
 func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, error) {
+	if r.Kind == condition.News {
+		return nil, &ValidationError{"a news rule fires on press releases, not on daily candles, so it has no backtest; backtest a rule on price, indicators or fields"}
+	}
 	for _, spec := range r.Parsed.Indicators {
 		if spec.Interval != condition.DailyInterval {
 			return nil, &ValidationError{fmt.Sprintf(

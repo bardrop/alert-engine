@@ -76,7 +76,7 @@ func TestIndicatorSeesEarlierCandles(t *testing.T) {
 		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":2}},"op":"gt","right":{"value":0}}}`)
 	h.mustEval(evalTick("EVAL:B", 9, "15:02:20"))
 	as := h.alertsOf("u1")
-	if len(as) != 1 || as[0].Values["sma(1min,time_period=2)"] != 6 {
+	if len(as) != 1 || as[0].Values["sma(1min,time_period=2)"] != 6.0 {
 		t.Fatalf("alerts = %+v, want one with sma 6 from the candles before the rule", as)
 	}
 }
@@ -115,7 +115,7 @@ func TestLiveWarmUp(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	as := h.alertsOf("u1")
-	if len(as) != 1 || as[0].Values["sma(1min,time_period=2)"] != 25 {
+	if len(as) != 1 || as[0].Values["sma(1min,time_period=2)"] != 25.0 {
 		t.Fatalf("alerts = %+v, want one with sma 25 from the warm-up candles", as)
 	}
 }

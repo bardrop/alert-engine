@@ -137,6 +137,16 @@ func TestBacktestRejectsIntraday(t *testing.T) {
 	}
 }
 
+func TestBacktestRejectsNews(t *testing.T) {
+	svc := NewService(loadFixture(t))
+	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"news":{}}}`))
+	_, err := svc.Backtest(context.Background(), r, 30)
+	var verr *ValidationError
+	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "news rule") {
+		t.Fatalf("err = %v, want a ValidationError about news rules", err)
+	}
+}
+
 func TestBacktestHitValues(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`))

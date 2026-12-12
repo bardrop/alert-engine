@@ -29,7 +29,7 @@ func TestSinceFormats(t *testing.T) {
 	}
 	for i, d := range []time.Duration{-time.Second, 123 * time.Millisecond, time.Hour} {
 		a := Alert{ID: "r:EVAL:A:" + string(rune('1'+i)), UserID: "u1", RuleID: "r", Symbol: "EVAL:A",
-			TriggeredAt: base.Add(d), DetectedAt: base.Add(d), Values: map[string]float64{"price": 1}}
+			TriggeredAt: base.Add(d), DetectedAt: base.Add(d), Values: map[string]any{"price": 1.0}}
 		if err := repo.Insert(context.Background(), tx, []Alert{a}); err != nil {
 			t.Fatal(err)
 		}

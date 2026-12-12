@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 )
@@ -22,13 +23,16 @@ const (
 	// Daily rules run on closed daily candles. A rule is daily when it reads
 	// a 1day indicator or a fundamentals field.
 	Daily Kind = "daily"
+	// News rules fire once per press release of their symbols: the whole
+	// condition is {"news": {}}.
+	News Kind = "news"
 )
 
 // Condition is a parsed, validated condition tree.
 type Condition struct {
-	Root        *Node
+	Root        *Node           // nil for a news rule: it has no tree to evaluate
 	Comparisons []*Comparison   // in tree order; Comparisons[i].Index == i
-	Kind        Kind            // stream or daily
+	Kind        Kind            // stream, daily or news
 	Indicators  []IndicatorSpec // distinct indicators the tree reads
 	Fields      []string        // distinct fundamentals paths the tree reads
 }
@@ -55,6 +59,9 @@ func Parse(raw json.RawMessage) (*Condition, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.news {
+		return &Condition{Kind: News}, nil
+	}
 	kind, err := p.uses.kind()
 	if err != nil {
 		return nil, err
@@ -71,6 +78,7 @@ func Parse(raw json.RawMessage) (*Condition, error) {
 type parser struct {
 	cmps []*Comparison
 	uses *uses
+	news bool // the condition is {"news": {}}
 }
 
 func (p *parser) node(path string, raw json.RawMessage) (*Node, error) {
@@ -82,6 +90,8 @@ func (p *parser) node(path string, raw json.RawMessage) (*Node, error) {
 		return nil, invalid(path, "must be an object", `send {"all": [...]}, {"any": [...]} or {"left": ..., "op": ..., "right": ...}`)
 	}
 	switch {
+	case obj["news"] != nil:
+		return nil, p.parseNews(path, obj)
 	case obj["all"] != nil:
 		children, err := p.list(path, "all", obj)
 		return &Node{All: children}, err
@@ -92,6 +102,26 @@ func (p *parser) node(path string, raw json.RawMessage) (*Node, error) {
 		cmp, err := p.comparison(path, obj)
 		return &Node{Cmp: cmp}, err
 	}
+}
+
+// parseNews accepts {"news": {}} as the whole condition. A press release is
+// an event, not a state, so all/any cannot combine it with comparisons.
+func (p *parser) parseNews(path string, obj map[string]json.RawMessage) error {
+	if path != "condition" {
+		return invalid(path+".news", "news must be the whole condition", `send "condition": {"news": {}} in a rule of its own`)
+	}
+	if err := onlyKeys(path, obj, "news"); err != nil {
+		return err
+	}
+	var opts map[string]json.RawMessage
+	if isNull(obj["news"]) || json.Unmarshal(obj["news"], &opts) != nil {
+		return invalid(path+".news", "must be an object", `send {"news": {}}`)
+	}
+	if keys := slices.Sorted(maps.Keys(opts)); len(keys) > 0 {
+		return invalid(path+".news", fmt.Sprintf("unknown key %q", keys[0]), `send {"news": {}}; it takes no options`)
+	}
+	p.news = true
+	return nil
 }
 
 func (p *parser) list(path, key string, obj map[string]json.RawMessage) ([]*Node, error) {
