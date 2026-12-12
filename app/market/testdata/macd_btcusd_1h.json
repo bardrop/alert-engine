@@ -1,0 +1,38 @@
+{
+  "meta": {
+    "symbol": "BTC/USD",
+    "interval": "1h",
+    "currency_base": "Bitcoin",
+    "currency_quote": "US Dollar",
+    "exchange": "Binance",
+    "type": "Digital Currency",
+    "indicator": {
+      "name": "MACD - Moving Average Convergence Divergence",
+      "series_type": "close",
+      "fast_period": 12,
+      "slow_period": 26,
+      "signal_period": 9
+    }
+  },
+  "values": [
+    {
+      "datetime": "2026-12-12 09:00:00",
+      "macd": "143.58430",
+      "macd_signal": "55.92743",
+      "macd_hist": "87.65687"
+    },
+    {
+      "datetime": "2026-12-12 08:00:00",
+      "macd": "133.94374",
+      "macd_signal": "34.013217",
+      "macd_hist": "99.93052"
+    },
+    {
+      "datetime": "2026-12-12 07:00:00",
+      "macd": "120.55809",
+      "macd_signal": "9.030587",
+      "macd_hist": "111.52750"
+    }
+  ],
+  "status": "ok"
+}

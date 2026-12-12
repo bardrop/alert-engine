@@ -1,0 +1,53 @@
+{
+  "meta": {
+    "symbol": "AAPL",
+    "name": "Apple Inc.",
+    "currency": "USD",
+    "exchange": "NASDAQ",
+    "mic_code": "XNGS",
+    "exchange_timezone": "America/New_York"
+  },
+  "earnings": [
+    {
+      "date": "2026-11-02",
+      "time": "After Hours",
+      "eps_estimate": 1.98,
+      "eps_actual": 2.1,
+      "difference": 0.12,
+      "surprise_prc": 6.06
+    },
+    {
+      "date": "2026-07-30",
+      "time": "After Hours",
+      "eps_estimate": 1.89,
+      "eps_actual": 2.02,
+      "difference": 0.13,
+      "surprise_prc": 6.88
+    },
+    {
+      "date": "2026-04-30",
+      "time": "After Hours",
+      "eps_estimate": 1.94,
+      "eps_actual": 2.01,
+      "difference": 0.07,
+      "surprise_prc": 3.61
+    },
+    {
+      "date": "2026-01-29",
+      "time": "After Hours",
+      "eps_estimate": 2.67,
+      "eps_actual": 2.84,
+      "difference": 0.17,
+      "surprise_prc": 6.37
+    },
+    {
+      "date": "2025-10-30",
+      "time": "After Hours",
+      "eps_estimate": 1.77,
+      "eps_actual": 1.85,
+      "difference": 0.08,
+      "surprise_prc": 4.52
+    }
+  ],
+  "status": "ok"
+}

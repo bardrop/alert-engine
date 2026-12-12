@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "symbol": "AAPL",
+    "interval": "1h",
+    "currency": "USD",
+    "exchange_timezone": "America/New_York",
+    "exchange": "NASDAQ",
+    "mic_code": "XNGS",
+    "type": "Common Stock"
+  },
+  "values": [
+    {"datetime": "2026-12-11 15:30:00", "open": "360.95000", "high": "361.60001", "low": "360.70000", "close": "361.20000", "volume": "2211400"},
+    {"datetime": "2026-12-11 14:30:00", "open": "360.10001", "high": "361.05000", "low": "359.98001", "close": "360.85001", "volume": "3105200"},
+    {"datetime": "2026-12-11 13:30:00", "open": "360.30000", "high": "360.55000", "low": "359.60001", "close": "359.92000", "volume": "2876300"},
+    {"datetime": "2026-12-11 12:30:00", "open": "359.75000", "high": "360.48001", "low": "359.51001", "close": "360.10500", "volume": "2540800"}
+  ],
+  "status": "ok"
+}

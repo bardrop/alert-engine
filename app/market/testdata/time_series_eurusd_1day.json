@@ -1,0 +1,33 @@
+{
+  "meta": {
+    "symbol": "EUR/USD",
+    "interval": "1day",
+    "currency_base": "Euro",
+    "currency_quote": "US Dollar",
+    "type": "Physical Currency"
+  },
+  "values": [
+    {
+      "datetime": "2026-12-12",
+      "open": "1.07819",
+      "high": "1.07951",
+      "low": "1.0773",
+      "close": "1.07845"
+    },
+    {
+      "datetime": "2026-12-11",
+      "open": "1.07617",
+      "high": "1.08494",
+      "low": "1.0755",
+      "close": "1.07826"
+    },
+    {
+      "datetime": "2026-12-10",
+      "open": "1.08828",
+      "high": "1.08977",
+      "low": "1.07607",
+      "close": "1.07638"
+    }
+  ],
+  "status": "ok"
+}
