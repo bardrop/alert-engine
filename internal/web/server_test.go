@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -80,5 +81,19 @@ func TestFormatTime(t *testing.T) {
 	ts := time.Date(2026, 12, 12, 19, 0, 0, 480_000_000, time.FixedZone("Dubai", 4*3600))
 	if got, want := FormatTime(ts), "2026-12-12T15:00:00.480Z"; got != want {
 		t.Fatalf("FormatTime = %q, want %q", got, want)
+	}
+}
+
+func TestInternalHidesAndLogsError(t *testing.T) {
+	var logs strings.Builder
+	r := NewRouter(slog.New(slog.NewTextHandler(&logs, nil)))
+	r.GET("/fail", func(c *gin.Context) { Internal(c, errors.New("disk on fire")) })
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/fail", nil))
+	if w.Code != 500 || strings.Contains(w.Body.String(), "disk") || !strings.Contains(w.Body.String(), `"error":`) {
+		t.Fatalf("got %d %s", w.Code, w.Body)
+	}
+	if !strings.Contains(logs.String(), "disk on fire") {
+		t.Fatalf("error not logged: %s", logs.String())
 	}
 }

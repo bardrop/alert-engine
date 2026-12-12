@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -52,7 +51,7 @@ func (c *Controller) create(ctx *gin.Context) {
 		web.Error(ctx, http.StatusRequestEntityTooLarge, "could not read the body: %v; send a smaller request", err)
 		return
 	}
-	x, err := c.svc.Create(ctx, ctx.Param("user_id"), body)
+	x, err := c.svc.Create(ctx.Request.Context(), ctx.Param("user_id"), body)
 	if err != nil {
 		writeErr(ctx, err)
 		return
@@ -61,7 +60,7 @@ func (c *Controller) create(ctx *gin.Context) {
 }
 
 func (c *Controller) list(ctx *gin.Context) {
-	rules, err := c.svc.List(ctx, ctx.Param("user_id"))
+	rules, err := c.svc.List(ctx.Request.Context(), ctx.Param("user_id"))
 	if err != nil {
 		writeErr(ctx, err)
 		return
@@ -74,7 +73,7 @@ func (c *Controller) list(ctx *gin.Context) {
 }
 
 func (c *Controller) delete(ctx *gin.Context) {
-	if err := c.svc.Delete(ctx, ctx.Param("user_id"), ctx.Param("rule_id")); err != nil {
+	if err := c.svc.Delete(ctx.Request.Context(), ctx.Param("user_id"), ctx.Param("rule_id")); err != nil {
 		writeErr(ctx, err)
 		return
 	}
@@ -90,7 +89,6 @@ func writeErr(ctx *gin.Context, err error) {
 		web.Error(ctx, http.StatusNotFound, "rule %q not found for user %q; list the rules with GET /users/%s/rules",
 			ctx.Param("rule_id"), ctx.Param("user_id"), ctx.Param("user_id"))
 	default:
-		_ = ctx.Error(err)
-		web.Error(ctx, http.StatusInternalServerError, "internal error at %s", time.Now().UTC().Format(time.RFC3339))
+		web.Internal(ctx, err)
 	}
 }

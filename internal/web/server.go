@@ -35,6 +35,13 @@ func Error(c *gin.Context, status int, format string, args ...any) {
 	c.AbortWithStatusJSON(status, gin.H{"error": fmt.Sprintf(format, args...)})
 }
 
+// Internal answers 500 and keeps err for the request log; the client sees
+// no internals.
+func Internal(c *gin.Context, err error) {
+	_ = c.Error(err)
+	Error(c, http.StatusInternalServerError, "internal error; retry, and report it if it persists")
+}
+
 // FormatTime writes API times: RFC 3339 in UTC with milliseconds, for example
 // 2026-12-12T15:00:00.480Z.
 func FormatTime(t time.Time) string {

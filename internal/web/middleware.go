@@ -28,14 +28,20 @@ func RequestLog(log *slog.Logger) gin.HandlerFunc {
 		start := time.Now()
 		c.Next()
 		level := slog.LevelInfo
-		if c.Request.URL.Path == "/healthz" {
-			level = slog.LevelDebug
-		}
-		log.Log(c.Request.Context(), level, "http",
+		attrs := []any{
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
 			"status", c.Writer.Status(),
-			"ms", time.Since(start).Milliseconds())
+			"ms", time.Since(start).Milliseconds(),
+		}
+		switch {
+		case len(c.Errors) > 0:
+			level = slog.LevelError
+			attrs = append(attrs, "error", c.Errors.String())
+		case c.Request.URL.Path == "/healthz":
+			level = slog.LevelDebug
+		}
+		log.Log(c.Request.Context(), level, "http", attrs...)
 	}
 }
 
