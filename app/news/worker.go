@@ -57,6 +57,8 @@ type Worker struct {
 	rules map[string]rule.Rule               // news rules by ID
 	seen  map[rule.Pair]map[string]time.Time // release ID: release time, as stored
 	due   map[string]time.Time               // next poll of each symbol
+
+	problems rule.ProblemSet // what keeps news rules from working, for GET /rules
 }
 
 // pairState is the stored state of a rule on a symbol: the releases it has
@@ -174,6 +176,7 @@ func (w *Worker) dueJobs(now time.Time) []job {
 	for symbol := range w.due {
 		if _, ok := bySymbol[symbol]; !ok {
 			delete(w.due, symbol)
+			w.problems.Replace(symbol, nil)
 		}
 	}
 	var jobs []job
@@ -198,16 +201,24 @@ func (w *Worker) poll(ctx context.Context, j job) {
 	for _, r := range j.rules[1:] {
 		oldest = minTime(oldest, r.CreatedAt)
 	}
-	releases, err := w.fetch(ctx, j.symbol, maxTime(oldest, start.Add(-lookback)))
+	since := maxTime(oldest, start.Add(-lookback))
+	releases, capped, err := w.fetch(ctx, j.symbol, since)
 	now := w.now()
 	w.mu.Lock()
 	w.due[j.symbol] = now.Add(wait(err))
 	w.mu.Unlock()
-	if err != nil {
+	switch {
+	case err != nil:
 		if ctx.Err() == nil {
 			w.log.Warn("press releases", "symbol", j.symbol, "error", err)
+			w.problems.Set(j.symbol, newsTopic, pollReason(err))
 		}
 		return
+	case capped:
+		w.log.Warn("press releases past the last page were not read", "symbol", j.symbol, "since", since)
+		w.problems.Set(j.symbol, newsTopic, cappedReason(since))
+	default:
+		w.problems.Clear(j.symbol, newsTopic)
 	}
 	slices.Reverse(releases) // oldest first, so alerts come in release order
 
@@ -265,20 +276,20 @@ func (w *Worker) poll(ctx context.Context, j job) {
 	}
 }
 
-// fetch reads pages, newest first, until a short page or maxPages.
-func (w *Worker) fetch(ctx context.Context, symbol string, since time.Time) ([]market.Release, error) {
-	var all []market.Release
+// fetch reads pages, newest first, until a short page or maxPages. capped
+// reports that the last page was full: older releases may not be read.
+func (w *Worker) fetch(ctx context.Context, symbol string, since time.Time) (all []market.Release, capped bool, err error) {
 	for page := 1; page <= maxPages; page++ {
 		got, err := w.src.PressReleases(ctx, symbol, since, page, pageSize)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		all = append(all, got...)
 		if len(got) < pageSize {
-			break
+			return all, false, nil
 		}
 	}
-	return all, nil
+	return all, true, nil
 }
 
 // wait is how long until the next poll after one that ended with err: a
