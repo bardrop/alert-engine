@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	queueSize = 4096 // a full queue blocks producers; ticks are never dropped
-	maxBatch  = 1000 // events applied per commit
+	queueSize      = 4096 // a full queue blocks producers; ticks are never dropped
+	maxBatch       = 1000 // events applied per commit
+	warmUpsAtATime = 4    // concurrent warm-up fetches
 )
 
 // History gives closed candles to warm up live symbols' indicators:
@@ -38,6 +39,7 @@ type Engine struct {
 
 	warmCtx    context.Context // cancelled when Run returns: stops warm-up fetches
 	warmCancel context.CancelFunc
+	warmSlots  chan struct{} // bounds concurrent warm-up fetches
 
 	// Owned by the loop goroutine (and by Load, before Run starts).
 	symbols map[string]*symbol
@@ -58,6 +60,7 @@ func New(db *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 		done:       make(chan struct{}),
 		warmCtx:    warmCtx,
 		warmCancel: warmCancel,
+		warmSlots:  make(chan struct{}, warmUpsAtATime),
 		symbols:    map[string]*symbol{},
 		slots:      map[string][]*slot{},
 		warming:    map[string]bool{},
@@ -353,6 +356,12 @@ func (e *Engine) requestWarmUp(symbol, interval string) {
 	}
 	e.warming[key] = true
 	go func() {
+		select {
+		case e.warmSlots <- struct{}{}:
+			defer func() { <-e.warmSlots }()
+		case <-e.warmCtx.Done():
+			return
+		}
 		got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, maxCandles)
 		if err != nil {
 			if e.warmCtx.Err() == nil {

@@ -50,9 +50,10 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// One credit budget for every REST call; 10 of the plan's 610 per minute
-	// stay free as headroom.
-	client := market.NewClient("", cfg.APIKey, market.NewLimiter(600), log)
+	// The plan allows 610 credits a minute. Stream warm-ups get 200 of them
+	// and daily data 400, so neither can starve the other; 10 stay free.
+	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
+	client := market.NewClient("", cfg.APIKey, market.NewLimiter(400), log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callback closes over eng, which is set right after.
@@ -60,7 +61,7 @@ func serve(ctx context.Context, cfg config) error {
 	stream := market.NewStream(cfg.APIKey, func(symbol string, price float64, ts time.Time) {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: ts})
 	}, log)
-	eng = engine.New(conn, stream, client, log)
+	eng = engine.New(conn, stream, warmUps, log)
 	rules := rule.NewService(rule.NewRepository(conn), eng)
 	all, err := rules.All(ctx)
 	if err != nil {
