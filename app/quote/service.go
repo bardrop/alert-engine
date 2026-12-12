@@ -71,6 +71,7 @@ type Miss struct {
 var (
 	errNoEvalTick = errors.New("no tick yet; EVAL: symbols get prices only from POST /eval/ticks")
 	errNoAnswer   = fmt.Errorf("market data did not answer within %v; retry in a few seconds", askTimeout)
+	errFailed     = errors.New("market data failed; retry in a few seconds")
 )
 
 // Quotes returns the latest price of each symbol it can find, in the order
@@ -136,33 +137,45 @@ func (s *Service) ask(ctx context.Context, symbol string) (Quote, error) {
 		defer cancel()
 		p, asOf, err := s.src.Price(ctx, symbol)
 		if market.Rejected(err) {
-			s.miss(symbol, apiMessage(err))
+			msg, _ := apiMessage(err)
+			s.miss(symbol, msg)
 		}
 		return Quote{symbol, p, asOf}, err
 	})
 	select {
 	case res := <-ask:
-		switch {
-		case res.Err == nil:
-			return res.Val.(Quote), nil
-		case errors.Is(res.Err, context.DeadlineExceeded): // the ask's own time ran out
-			return Quote{}, errNoAnswer
-		case market.Rejected(res.Err):
-			return Quote{}, fmt.Errorf("refused by Twelve Data: %s", apiMessage(res.Err))
-		default:
-			return Quote{}, fmt.Errorf("market data failed: %s; retry in a few seconds", apiMessage(res.Err))
+		if res.Err != nil {
+			return Quote{}, why(res.Err)
 		}
+		return res.Val.(Quote), nil
 	case <-ctx.Done():
 		return Quote{}, errNoAnswer
 	}
 }
 
-// apiMessage is Twelve Data's own reason for err, when it gave one.
-func apiMessage(err error) string {
-	if apiErr, ok := errors.AsType[*market.APIError](err); ok {
-		return apiErr.Message
+// why is the reason a client sees for a failed ask. Only Twelve Data's own
+// words pass through: other error text can name hosts and addresses.
+func why(err error) error {
+	msg, fromAPI := apiMessage(err)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded): // the ask's own time ran out
+		return errNoAnswer
+	case market.Rejected(err):
+		return fmt.Errorf("refused by Twelve Data: %s", msg)
+	case fromAPI:
+		return fmt.Errorf("market data failed: %s; retry in a few seconds", msg)
+	default:
+		return errFailed
 	}
-	return err.Error()
+}
+
+// apiMessage is Twelve Data's own reason for err, if it gave one.
+func apiMessage(err error) (string, bool) {
+	apiErr, ok := errors.AsType[*market.APIError](err)
+	if !ok {
+		return "", false
+	}
+	return apiErr.Message, true
 }
 
 // refused returns the API's refusal of symbol, if it is recent.

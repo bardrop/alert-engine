@@ -109,7 +109,8 @@ func TestAPIFailureFallsBackToTheOldTick(t *testing.T) {
 		if want := []Quote{{"AAPL", 330, old}}; !same(got, want) {
 			t.Errorf("Quotes = %v, want %v: the old tick beats nothing", got, want)
 		}
-		want := []Miss{{"MSFT", "market data failed: connection refused; retry in a few seconds"}}
+		// The error's own text stays inside: it can name hosts and addresses.
+		want := []Miss{{"MSFT", "market data failed; retry in a few seconds"}}
 		if !slices.Equal(missing, want) {
 			t.Errorf("missing = %v, want %v", missing, want)
 		}
