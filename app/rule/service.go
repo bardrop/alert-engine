@@ -74,7 +74,7 @@ func (s *Service) Create(ctx context.Context, userID string, body []byte) (Rule,
 	if err != nil {
 		return Rule{}, err
 	}
-	x, err := validate(req)
+	x, err := s.validate(req)
 	if err != nil {
 		return Rule{}, err
 	}
@@ -132,7 +132,7 @@ func decode(body []byte) (createRequest, error) {
 	return req, nil
 }
 
-func validate(req createRequest) (Rule, error) {
+func (s *Service) validate(req createRequest) (Rule, error) {
 	bad := func(format string, args ...any) (Rule, error) {
 		return Rule{}, &ValidationError{fmt.Sprintf(format, args...)}
 	}
@@ -149,6 +149,9 @@ func validate(req createRequest) (Rule, error) {
 		sym = strings.TrimSpace(sym)
 		switch {
 		case sym == "" || strings.ContainsAny(sym, " \t\n,"):
+			if err := s.exchangeHint(sym); err != nil {
+				return bad(`symbols[%d]: %v`, i, err)
+			}
 			return bad(`symbols[%d]: %q is not a symbol; use a ticker such as "AAPL" or "EUR/USD"`, i, req.Symbols[i])
 		case seen[sym]:
 			return bad(`symbols[%d]: %q is listed twice; list each symbol once`, i, sym)
@@ -175,6 +178,21 @@ func validate(req createRequest) (Rule, error) {
 
 // checkSymbols refuses a symbol Twelve Data does not know. It runs after
 // validate, so a request with a lasting problem gets its 400, not a 503.
+// exchangeHint returns the symbol list's error for sym when only its exchange
+// name has spaces, as in "DOGE/USD:Coinbase Pro": that error says which plain
+// symbol to use. It returns nil when there is no better hint.
+func (s *Service) exchangeHint(sym string) error {
+	base, _, ok := strings.Cut(sym, ":")
+	if !ok || base == "" || strings.ContainsAny(base, " \t\n,") || s.symbols == nil ||
+		(s.skipPrefix != "" && strings.HasPrefix(sym, s.skipPrefix)) {
+		return nil
+	}
+	if err := s.symbols.Check(sym); err != nil && !errors.Is(err, symbol.ErrNotLoaded) {
+		return err
+	}
+	return nil
+}
+
 func (s *Service) checkSymbols(symbols []string) error {
 	if s.symbols == nil {
 		return nil

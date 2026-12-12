@@ -114,6 +114,10 @@ func TestCreateRefusesSymbolsTwelveDataDoesNotKnow(t *testing.T) {
 	}{
 		{`["eth/usd"]`, `symbols[0]: "eth/usd" is not a symbol; use "ETH/USD"`},
 		{`["AAPL","DOGE/USD:Binance"]`, `symbols[1]: "DOGE/USD:Binance" has an exchange suffix, which is not supported; use the plain symbol "DOGE/USD"`},
+		// Exchange names can have spaces; the hint must still say what to use.
+		{`["DOGE/USD:Coinbase Pro"]`, `symbols[0]: "DOGE/USD:Coinbase Pro" has an exchange suffix, which is not supported; use the plain symbol "DOGE/USD"`},
+		{`["DOGE USD:Binance"]`, `symbols[0]: "DOGE USD:Binance" is not a symbol; use a ticker such as "AAPL" or "EUR/USD"`},
+		{`["EVAL:A B"]`, `symbols[0]: "EVAL:A B" is not a symbol; use a ticker such as "AAPL" or "EUR/USD"`},
 		{`["AUDUSD"]`, `symbols[0]: "AUDUSD" is an unknown symbol; check the spelling (forex and crypto use a slash, e.g. "AUD/USD")`},
 	}
 	for _, tt := range tests {
