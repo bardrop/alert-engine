@@ -22,6 +22,7 @@ const maxBodyBytes = 8 << 20
 func NewRouter(log *slog.Logger) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	r.Use(ClientLog(log))
 	r.Use(Recover(log), RequestLog(log), NoBody(), BodyLimit(maxBodyBytes))
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})

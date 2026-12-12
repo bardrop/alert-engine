@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -291,4 +292,51 @@ func TestEverySymbolWithoutAPriceSaysWhy(t *testing.T) {
 			t.Errorf("asked the API for %v, want MSFT twice", asked)
 		}
 	})
+}
+
+// Failed asks are logged at most once a minute: when the page's credits are
+// spent, thousands of asks can fail in a minute, and one line says so. The
+// next line counts the failures it skipped.
+func TestFailedAsksAreLoggedAtMostOnceAMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		down := errors.New("dial tcp 10.0.0.1:443: connection refused")
+		src := &fakeSource{errs: map[string]error{"AAPL": down, "MSFT": down}}
+		s := NewService(fakeLive{}, src, slog.New(slog.NewTextHandler(&buf, nil)))
+
+		for range 3 {
+			s.Quotes(t.Context(), []string{"AAPL", "MSFT"})
+		}
+		if n := strings.Count(buf.String(), "price ask failed"); n != 1 {
+			t.Fatalf("%d lines in the first minute, want 1:\n%s", n, buf.String())
+		}
+		time.Sleep(time.Minute)
+		s.Quotes(t.Context(), []string{"AAPL"})
+		log := buf.String()
+		if n := strings.Count(log, "price ask failed"); n != 2 {
+			t.Fatalf("%d lines after a minute, want 2:\n%s", n, log)
+		}
+		if !strings.Contains(log, "skipped=5") {
+			t.Errorf("log = %q, want the second line to count the 5 failures it skipped", log)
+		}
+		s.Quotes(t.Context(), []string{"MSFT"}) // skipped: one more in this minute
+		time.Sleep(time.Minute)
+		s.Quotes(t.Context(), []string{"AAPL"})
+		if lines := strings.Split(strings.TrimSpace(buf.String()), "\n"); len(lines) != 3 || !strings.Contains(lines[2], "skipped=1") {
+			t.Errorf("log = %q, want a third line that counts only the 1 failure since the second", buf.String())
+		}
+	})
+}
+
+// When this minute's credits are spent, the ask fails at once (the limiter
+// does not wait past the ask's time), and the client is told why instead of
+// "market data failed".
+func TestSpentCreditsSaySo(t *testing.T) {
+	src := &fakeSource{errs: map[string]error{"AAPL": fmt.Errorf("/price AAPL: %w", market.ErrNoCredits)}}
+	s := NewService(fakeLive{}, src, discard)
+	_, missing := s.Quotes(t.Context(), []string{"AAPL"})
+	const want = "no credits left for prices this minute; retry next minute"
+	if len(missing) != 1 || missing[0].Reason != want {
+		t.Fatalf("missing = %v, want AAPL: %q", missing, want)
+	}
 }

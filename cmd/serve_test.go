@@ -262,3 +262,15 @@ func (f *fakeTwelveData) subscribes() []string {
 	defer f.mu.Unlock()
 	return slices.Clone(f.subs)
 }
+
+// The boot count caps the key's minute at what the budgets add up to, not
+// the plan's limit: other callers of the same key (a probe, the old process's
+// last calls) keep the rest, so a restart does not run into a 429.
+func TestKeyLimitIsTheBudgetsSum(t *testing.T) {
+	if got := keyLimit(610); got != 600 {
+		t.Errorf("keyLimit(610) = %d, want 600, the budgets' sum", got)
+	}
+	if got := keyLimit(300); got != 300 {
+		t.Errorf("keyLimit(300) = %d, want 300: a smaller plan still caps the key", got)
+	}
+}

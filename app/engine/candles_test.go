@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/bardrop/alert-engine/app/condition"
 	"github.com/bardrop/alert-engine/app/market"
@@ -19,15 +20,23 @@ type fakeHistory struct {
 	mu      sync.Mutex
 	candles map[string][]market.Candle // by symbol + " " + interval
 	calls   int
-	busy    int           // the first calls fail with a 429
-	err     error         // when set, every call fails with it
-	gate    chan struct{} // when set, calls wait until it is closed
+	asked   []string                 // "symbol interval n" of each call
+	busy    int                      // the first calls fail with a 429
+	err     error                    // when set, every call fails with it
+	gate    chan struct{}            // when set, calls wait until it is closed
+	gates   map[string]chan struct{} // calls for "symbol interval n" wait until it is closed
 }
 
 func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
-	if f.gate != nil {
+	f.mu.Lock()
+	gate := f.gates[fmt.Sprint(symbol, " ", interval, " ", n)]
+	f.mu.Unlock()
+	for _, g := range []chan struct{}{f.gate, gate} {
+		if g == nil {
+			continue
+		}
 		select {
-		case <-f.gate:
+		case <-g:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -35,6 +44,7 @@ func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.asked = append(f.asked, fmt.Sprint(symbol, " ", interval, " ", n))
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -46,6 +56,19 @@ func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n
 		return nil, errors.New("no data")
 	}
 	return c[max(0, len(c)-n):], nil
+}
+
+// hold makes the calls for "symbol interval n" wait until the returned
+// func is called.
+func (f *fakeHistory) hold(call string) (release func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gates == nil {
+		f.gates = map[string]chan struct{}{}
+	}
+	g := make(chan struct{})
+	f.gates[call] = g
+	return sync.OnceFunc(func() { close(g) })
 }
 
 func (f *fakeHistory) callCount() int {
@@ -61,7 +84,7 @@ func (h *harness) waitCandles(symbol string) {
 	for {
 		h.sync()
 		var n int
-		if err := h.conn.QueryRow(`SELECT COUNT(*) FROM candles WHERE symbol = ?`, symbol).Scan(&n); err != nil {
+		if err := h.conn.QueryRow(`SELECT COUNT(*) FROM candle_blocks WHERE symbol = ?`, symbol).Scan(&n); err != nil {
 			h.t.Fatal(err)
 		}
 		if n > 0 {
@@ -84,6 +107,9 @@ func at(hhmmss string) time.Time {
 	}
 	return time.Date(2026, 12, 12, t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
 }
+
+// ns is at as unix nanoseconds, the time unit of a candle.
+func ns(hhmmss string) int64 { return at(hhmmss).UnixNano() }
 
 func evalTick(sym string, price float64, hhmmss string) Tick {
 	return Tick{Symbol: sym, Price: price, Time: at(hhmmss)}
@@ -206,11 +232,10 @@ func TestBadIndicatorParamsRejectedAtCreate(t *testing.T) {
 // newSeries is a series with one SMA instance, for candle tests.
 func newSeries(t *testing.T, interval string, period int) *series {
 	t.Helper()
-	d, ok := condition.IntervalDuration(interval)
-	if !ok {
+	if _, ok := condition.IntervalDuration(interval); !ok {
 		t.Fatalf("bad interval %q", interval)
 	}
-	sr := &series{interval: interval, d: d, inds: map[string]*instance{}}
+	sr := newSymbol("EVAL:T").ensureSeries(interval)
 	spec := condition.IndicatorSpec{Name: "sma", Interval: interval, Params: map[string]string{"time_period": strconv.Itoa(period)}}
 	if err := sr.ensure(spec); err != nil {
 		t.Fatal(err)
@@ -253,11 +278,63 @@ func TestLateMinuteCorrectsClosedCandle(t *testing.T) {
 	if sr.open.close != 3 {
 		t.Fatalf("open close = %v, want 3: a correction is not the current price", sr.open.close)
 	}
-	if c := sr.added[len(sr.added)-1]; !c.start.Equal(at("15:01:00")) || c.close != 6 {
+	if c := sr.added[len(sr.added)-1]; c.start != at("15:01:00").UnixNano() || c.close != 6 {
 		t.Fatalf("last added = %+v, want the corrected 15:01 candle so it is saved", c)
 	}
 	if sr.add(at("15:01:00"), 6) {
 		t.Fatal("the same close again changes nothing")
+	}
+}
+
+// In a full series a late price that fills a gap pushes the oldest candle
+// out; one older than every kept candle changes nothing.
+func TestLateMinuteFillsGapInAFullSeries(t *testing.T) {
+	sr := newSeries(t, "1min", 2)
+	sr.resize(3)
+	for _, m := range []string{"15:00:00", "15:01:00", "15:03:00", "15:04:00"} {
+		sr.add(at(m), 1)
+	}
+	// Full: 15:00, 15:01 and 15:03 closed; 15:04 open.
+	if !sr.add(at("15:02:00"), 5) {
+		t.Fatal("a late price in a gap must fill it")
+	}
+	var got []string
+	for _, c := range sr.closed {
+		got = append(got, time.Unix(0, c.start).UTC().Format("15:04"))
+	}
+	if !slices.Equal(got, []string{"15:01", "15:02", "15:03"}) || !sr.trimmed || cap(sr.closed) != 3 {
+		t.Fatalf("closed = %v (trimmed %v, array of %d), want 15:01 to 15:03 in an array of 3", got, sr.trimmed, cap(sr.closed))
+	}
+	if v, ok := sma(sr); !ok || v != 3 {
+		t.Fatalf("sma = %v %v, want 3: rebuilt on the kept closes 1, 5, 1", v, ok)
+	}
+	if sr.add(at("15:00:30"), 9) {
+		t.Fatal("a price older than every kept candle must change nothing")
+	}
+}
+
+// A series cut to keep fewer candles rebuilds its indicators on what is
+// left, as a restart would: an EMA remembers every close it was fed.
+func TestResizeRebuildsOnWhatIsKept(t *testing.T) {
+	sr := newSymbol("EVAL:T").ensureSeries("1min")
+	spec := condition.IndicatorSpec{Name: "ema", Interval: "1min", Output: "ema", Params: map[string]string{"time_period": "5"}}
+	if err := sr.ensure(spec); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		sr.push(candle{start: at("00:00:00").Add(time.Duration(i) * time.Minute).UnixNano(), close: float64(i % 7)})
+	}
+	if cut := sr.resize(20); cut != 80 || len(sr.closed) != 20 || cap(sr.closed) != 20 {
+		t.Fatalf("cut %d, kept %d in an array of %d; want 80, 20 and 20", cut, len(sr.closed), cap(sr.closed))
+	}
+	restored, err := newInstance(spec, sr.closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := sr.inds[instanceKey(spec)].ind.Value("ema")
+	want, _ := restored.ind.Value("ema")
+	if got != want {
+		t.Fatalf("ema after the cut %v, after a restart %v: want the same", got, want)
 	}
 }
 
@@ -315,7 +392,7 @@ func TestLateMinuteFillsGap(t *testing.T) {
 func TestWarmDropsStaleOpenCandle(t *testing.T) {
 	sr := newSeries(t, "1min", 2)
 	sr.add(at("15:00:00"), 1) // open at 15:00, then the process was down
-	sr.warm([]candle{{start: at("15:00:00"), close: 10}, {start: at("15:01:00"), close: 20}, {start: at("15:02:00"), close: 30}})
+	sr.warm([]candle{{start: ns("15:00:00"), close: 10}, {start: ns("15:01:00"), close: 20}, {start: ns("15:02:00"), close: 30}})
 	if sr.open != nil {
 		t.Fatalf("open = %+v, want none: the API closed that bucket", sr.open)
 	}
@@ -333,7 +410,7 @@ func TestWarmDropsStaleOpenCandle(t *testing.T) {
 func TestWarmKeepsCurrentOpenCandle(t *testing.T) {
 	sr := newSeries(t, "1min", 2)
 	sr.add(at("15:02:00"), 3)
-	sr.warm([]candle{{start: at("15:00:00"), close: 1}, {start: at("15:01:00"), close: 2}})
+	sr.warm([]candle{{start: ns("15:00:00"), close: 1}, {start: ns("15:01:00"), close: 2}})
 	if sr.open == nil || sr.open.close != 3 {
 		t.Fatalf("open = %+v, want the 15:02 candle at 3", sr.open)
 	}
@@ -504,11 +581,7 @@ func (h *harness) waitClose(symbol string, close float64) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		h.sync()
-		var n int
-		if err := h.conn.QueryRow(`SELECT COUNT(*) FROM candles WHERE symbol = ? AND close = ?`, symbol, close).Scan(&n); err != nil {
-			h.t.Fatal(err)
-		}
-		if n > 0 {
+		if slices.ContainsFunc(h.savedCandles(symbol, "1min"), func(c candle) bool { return c.close == close }) {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -574,7 +647,7 @@ func TestWarmUpIsNotACross(t *testing.T) {
 // after a restart and can cross on a tick that closes nothing.
 func TestLongHistoryMatchesARestart(t *testing.T) {
 	spec := condition.IndicatorSpec{Name: "ema", Interval: "1min", Output: "ema", Params: map[string]string{"time_period": "800"}}
-	sr := &series{interval: "1min", d: time.Minute, inds: map[string]*instance{}}
+	sr := newSymbol("EVAL:T").ensureSeries("1min")
 	if err := sr.ensure(spec); err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +656,7 @@ func TestLongHistoryMatchesARestart(t *testing.T) {
 		if i < 500 {
 			price = 200 // the oldest candles: a restart no longer has them
 		}
-		sr.push(candle{start: at("00:00:00").Add(time.Duration(i) * time.Minute), close: price})
+		sr.push(candle{start: at("00:00:00").Add(time.Duration(i) * time.Minute).UnixNano(), close: price})
 	}
 	restored, err := newInstance(spec, sr.closed)
 	if err != nil {
@@ -630,5 +703,12 @@ func TestLiveTickAtZeroOrBelowIsDropped(t *testing.T) {
 	as := h.alertsOf("u1")
 	if len(as) != 1 || as[0].Values["price"] != 3.0 {
 		t.Fatalf("alerts = %+v, want one, at price 3: the ticks at 0 and -1 are dropped", as)
+	}
+}
+
+// A candle is three 8-byte numbers: memory is candles × 24 B.
+func TestCandleIs24Bytes(t *testing.T) {
+	if n := unsafe.Sizeof(candle{}); n != 24 {
+		t.Fatalf("a candle takes %d B, want 24", n)
 	}
 }

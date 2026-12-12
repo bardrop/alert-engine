@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -8,22 +9,26 @@ import (
 	"github.com/bardrop/alert-engine/app/indicator"
 )
 
-// maxCandles is the closed-candle history kept per (symbol, interval): it
-// bounds memory, and every indicator we accept is ready within it, so it is
-// ready again right after a restart.
+// maxCandles is the most closed candles a series keeps: every indicator we
+// accept is ready within it, so it is ready again right after a restart. An
+// EVAL: series keeps all of it; a live one keeps what its indicators need.
 const maxCandles = indicator.MaxCandles
 
+// growStep is how many candles a series' array grows by until it is full.
+const growStep = blockLen
+
+// candle is one bucket of a series: three 8-byte numbers, 24 B.
 type candle struct {
-	start time.Time
+	start int64 // unix nanoseconds of the bucket's start
 	close float64
-	last  time.Time // the time that set close, saved with the candle; zero if unknown (from the API)
+	last  int64 // unix nanoseconds of the minute that set close, saved with the candle; 0 if unknown (from the API)
 }
 
 // lastMinute is the minute that set the close. If unknown, it is the bucket's
 // final minute, so a late price for an earlier minute cannot overwrite it.
-func (c candle) lastMinute(d time.Duration) time.Time {
-	if c.last.IsZero() {
-		return c.start.Add(d - time.Minute)
+func (c candle) lastMinute(d time.Duration) int64 {
+	if c.last == 0 {
+		return c.start + int64(d-time.Minute)
 	}
 	return c.last
 }
@@ -34,8 +39,10 @@ func (c candle) lastMinute(d time.Duration) time.Time {
 type series struct {
 	interval string
 	d        time.Duration
+	keep     int      // the most closed candles it keeps
+	warmed   int      // candles asked by the warm-up applied last; resize caps it at keep
 	open     *candle  // being built; nil before the first tick
-	closed   []candle // oldest first, at most maxCandles
+	closed   []candle // oldest first; once full, an array of exactly keep
 	inds     map[string]*instance
 
 	// What the next commit must write.
@@ -46,6 +53,7 @@ type series struct {
 
 type instance struct {
 	spec condition.IndicatorSpec
+	need int // closed candles it needs: indicator.Need
 	ind  indicator.Indicator
 }
 
@@ -62,74 +70,119 @@ func instanceKey(spec condition.IndicatorSpec) string {
 // one that set the close changes nothing. A bucket before the open one is a
 // correction to a closed candle: add reports whether it changed the history.
 func (sr *series) add(m time.Time, price float64) (corrected bool) {
-	bucket := m.Truncate(sr.d)
+	bucket, at := m.Truncate(sr.d).UnixNano(), m.UnixNano()
 	switch {
-	case sr.open != nil && bucket.Equal(sr.open.start):
-		if !m.Before(sr.open.last) {
-			sr.open.close, sr.open.last = price, m
+	case sr.open != nil && bucket == sr.open.start:
+		if at >= sr.open.last {
+			sr.open.close, sr.open.last = price, at
 		}
-	case sr.open != nil && bucket.After(sr.open.start):
+	case sr.open != nil && bucket > sr.open.start:
 		sr.push(*sr.open)
-		sr.open = &candle{start: bucket, close: price, last: m}
-	case sr.open == nil && (len(sr.closed) == 0 || bucket.After(sr.closed[len(sr.closed)-1].start)):
-		sr.open = &candle{start: bucket, close: price, last: m}
+		*sr.open = candle{start: bucket, close: price, last: at}
+	case sr.open == nil && (len(sr.closed) == 0 || bucket > sr.closed[len(sr.closed)-1].start):
+		sr.open = &candle{start: bucket, close: price, last: at}
 	default:
-		return sr.correct(bucket, m, price)
+		return sr.correct(bucket, at, price)
 	}
 	return false
 }
 
 // correct sets the close of the closed candle in bucket from a late price
-// for minute m, or fills the gap if that bucket has no candle. When the
+// for minute at, or fills the gap if that bucket has no candle. When the
 // history changes, the indicators are rebuilt on it and the candle is saved
 // again.
-func (sr *series) correct(bucket, m time.Time, price float64) bool {
-	i, found := slices.BinarySearchFunc(sr.closed, bucket, func(c candle, t time.Time) int {
-		return c.start.Compare(t)
+func (sr *series) correct(bucket, at int64, price float64) bool {
+	i, found := slices.BinarySearchFunc(sr.closed, bucket, func(c candle, t int64) int {
+		return cmp.Compare(c.start, t)
 	})
 	var c candle
 	switch {
 	case found:
-		if m.Before(sr.closed[i].lastMinute(sr.d)) {
+		if at < sr.closed[i].lastMinute(sr.d) {
 			return false
 		}
-		sr.closed[i].last = m
+		sr.closed[i].last = at
 		if sr.closed[i].close == price {
 			return false
 		}
 		sr.closed[i].close = price
 		c = sr.closed[i]
-	case i == 0 && len(sr.closed) >= maxCandles:
+	case i == 0 && len(sr.closed) >= sr.keep:
 		return false // older than the history we keep
+	case len(sr.closed) >= sr.keep: // full: the oldest goes, in place
+		c = candle{start: bucket, close: price, last: at}
+		copy(sr.closed[:i-1], sr.closed[1:i])
+		sr.closed[i-1] = c
+		sr.trimmed = true
 	default:
-		c = candle{start: bucket, close: price, last: m}
+		c = candle{start: bucket, close: price, last: at}
+		sr.room()
 		sr.closed = slices.Insert(sr.closed, i, c)
-		if len(sr.closed) > maxCandles {
-			sr.closed = sr.closed[1:]
-			sr.trimmed = true
-		}
 	}
 	sr.added = append(sr.added, c)
 	sr.rebuild()
 	return true
 }
 
-// push appends a closed candle and feeds it to the indicators. Past
-// maxCandles the oldest candle goes, and the indicators are rebuilt on what
-// is kept: a restart rebuilds them from the saved candles, so the running
-// ones must not remember more, or an EMA would read differently after it.
+// push appends a closed candle and feeds it to the indicators. When the
+// series is full the oldest candle goes, and the indicators are rebuilt on
+// what is kept: a restart rebuilds them from the saved candles, so the
+// running ones must not remember more, or an EMA would read differently
+// after it.
 func (sr *series) push(c candle) {
-	sr.closed = append(sr.closed, c)
 	sr.added = append(sr.added, c)
-	if len(sr.closed) > maxCandles {
-		sr.closed = sr.closed[len(sr.closed)-maxCandles:]
+	if len(sr.closed) >= sr.keep {
+		copy(sr.closed, sr.closed[1:])
+		sr.closed[len(sr.closed)-1] = c
 		sr.trimmed = true
 		sr.rebuild()
 		return
 	}
+	sr.room()
+	sr.closed = append(sr.closed, c)
 	for _, in := range sr.inds {
 		in.ind.Add(c.close)
 	}
+}
+
+// room makes the array big enough for one more candle. It grows by
+// growStep, up to keep, so a growing series has less than growStep spare
+// and a full one none.
+func (sr *series) room() {
+	if len(sr.closed) < cap(sr.closed) {
+		return
+	}
+	grown := make([]candle, len(sr.closed), min(len(sr.closed)+growStep, sr.keep))
+	copy(grown, sr.closed)
+	sr.closed = grown
+}
+
+// resize sets how many closed candles the series keeps, at least 1. Past
+// that, the oldest go, into an array of exactly that size, and the
+// indicators are rebuilt on what is left. It reports how many went.
+func (sr *series) resize(n int) int {
+	sr.keep = max(n, 1)
+	sr.warmed = min(sr.warmed, sr.keep)
+	cut := len(sr.closed) - sr.keep
+	if cut <= 0 {
+		return 0
+	}
+	kept := make([]candle, sr.keep)
+	copy(kept, sr.closed[cut:])
+	sr.closed = kept
+	sr.trimmed = true
+	sr.rebuild()
+	return cut
+}
+
+// need is the most closed candles an indicator of the series needs, at
+// least 1.
+func (sr *series) need() int {
+	n := 1
+	for _, in := range sr.inds {
+		n = max(n, in.need)
+	}
+	return n
 }
 
 // ensure adds an indicator instance for spec, replaying the history so it
@@ -149,6 +202,19 @@ func (sr *series) ensure(spec condition.IndicatorSpec) error {
 }
 
 func newInstance(spec condition.IndicatorSpec, history []candle) (*instance, error) {
+	need, err := indicator.Need(spec.Name, spec.Params)
+	if err != nil {
+		return nil, err
+	}
+	ind, err := replay(spec, history)
+	if err != nil {
+		return nil, err
+	}
+	return &instance{spec: spec, need: need, ind: ind}, nil
+}
+
+// replay is a new indicator for spec fed with the closes of history.
+func replay(spec condition.IndicatorSpec, history []candle) (indicator.Indicator, error) {
 	ind, err := indicator.New(spec.Name, spec.Params)
 	if err != nil {
 		return nil, err
@@ -156,7 +222,7 @@ func newInstance(spec condition.IndicatorSpec, history []candle) (*instance, err
 	for _, c := range history {
 		ind.Add(c.close)
 	}
-	return &instance{spec: spec, ind: ind}, nil
+	return ind, nil
 }
 
 // warm replaces the history with candles from the API: they are the
@@ -164,40 +230,49 @@ func newInstance(spec condition.IndicatorSpec, history []candle) (*instance, err
 // bucket, that candle is stale (saved before a restart) and is dropped. Closed
 // candles built here that are newer than the API's last one are kept.
 func (sr *series) warm(api []candle) {
-	if len(api) > 0 && sr.open != nil && !api[len(api)-1].start.Before(sr.open.start) {
+	if len(api) > 0 && sr.open != nil && api[len(api)-1].start >= sr.open.start {
 		sr.open = nil
 	}
 	var hist []candle
 	for _, c := range api {
-		if sr.open == nil || c.start.Before(sr.open.start) {
+		if sr.open == nil || c.start < sr.open.start {
 			hist = append(hist, c)
 		}
 	}
 	if len(hist) > 0 {
 		newest := hist[len(hist)-1].start
 		for _, c := range sr.closed {
-			if c.start.After(newest) {
+			if c.start > newest {
 				hist = append(hist, c)
 			}
 		}
 	} else {
 		hist = sr.closed
 	}
-	sr.closed = hist[max(0, len(hist)-maxCandles):]
+	n := min(len(hist), sr.keep)
+	sr.closed = make([]candle, n)
+	copy(sr.closed, hist[len(hist)-n:])
 	sr.rebuild()
 	sr.rewrite, sr.added, sr.trimmed = true, nil, false
 }
 
-// rebuild replays the history into new indicator instances, after a change
-// that is not at its end. Each spec was built before, so it cannot fail now.
+// rebuild replays the history into new indicators, after a change that is
+// not at its end. Each spec was built before, so it cannot fail now.
 func (sr *series) rebuild() {
-	for key, in := range sr.inds {
-		if fresh, err := newInstance(in.spec, sr.closed); err == nil {
-			sr.inds[key] = fresh
+	for _, in := range sr.inds {
+		if ind, err := replay(in.spec, sr.closed); err == nil {
+			in.ind = ind
 		}
 	}
 }
 
+// committed resets what the next commit must write. The array of a big
+// batch goes with it.
 func (sr *series) committed() {
-	sr.added, sr.trimmed, sr.rewrite = sr.added[:0], false, false
+	if cap(sr.added) > growStep {
+		sr.added = nil
+	} else {
+		sr.added = sr.added[:0]
+	}
+	sr.trimmed, sr.rewrite = false, false
 }

@@ -185,3 +185,76 @@ func TestKeyCountsOnlyCreditsSpent(t *testing.T) {
 		}
 	})
 }
+
+// A Take whose deadline comes before the next credit fails at once with
+// ErrNoCredits: waiting would only end in a timeout, and a caller like
+// GET /quotes would hang for nothing. A deadline after the next credit still
+// waits for it.
+func TestLimiterTakeFailsFastPastItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		l := NewLimiter(1, nil)
+		take(t, l, "2000-01-01T00:00:10Z") // the next credit is at 00:01:00
+
+		short, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if err := l.Take(short); !errors.Is(err, ErrNoCredits) {
+			t.Fatalf("Take = %v, want ErrNoCredits", err)
+		}
+		if now := time.Now(); !now.Equal(at("2000-01-01T00:00:10Z")) {
+			t.Fatalf("Take returned at %v, want at once", now.UTC())
+		}
+
+		long, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := l.Take(long); err != nil {
+			t.Fatalf("Take = %v, want the credit at 00:01:00", err)
+		}
+		if now := time.Now(); !now.Equal(at("2000-01-01T00:01:00Z")) {
+			t.Fatalf("Take returned at %v, want 00:01:00", now.UTC())
+		}
+	})
+}
+
+// Ready spends nothing and finds the next credit as Take would: the key's
+// minute (Twelve Data's count, preset), then the Limiter's own budget, then
+// its lenders'. A caller whose deadline comes before it gets ErrNoCredits.
+func TestLimiterReadyFindsTheNextCreditLikeTake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		ready := func(l *Limiter) error {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			return l.Ready(ctx)
+		}
+
+		spentKey := NewKey()
+		spentKey.Preset(at("2000-01-01T00:00:00Z"), 5, 5)
+		if err := ready(NewLimiter(3, spentKey)); !errors.Is(err, ErrNoCredits) {
+			t.Errorf("key spent: Ready = %v, want ErrNoCredits", err)
+		}
+
+		key := NewKey()
+		lender := NewLimiter(1, key)
+		l := NewLimiter(1, key)
+		l.Borrow(lender)
+		take(t, l, "2000-01-01T00:00:10Z")
+		if err := ready(l); err != nil {
+			t.Errorf("own budget spent, lender has one: Ready = %v, want nil", err)
+		}
+		take(t, l, "2000-01-01T00:00:10Z") // the lender's
+		if err := ready(l); !errors.Is(err, ErrNoCredits) {
+			t.Errorf("own budget and lender spent: Ready = %v, want ErrNoCredits", err)
+		}
+		if err := l.Ready(t.Context()); err != nil {
+			t.Errorf("no deadline: Ready = %v, want nil: the caller may wait", err)
+		}
+
+		sleepUntil("2000-01-01T00:01:00Z")
+		for name, l := range map[string]*Limiter{"key spent": NewLimiter(3, spentKey), "budgets spent": l} {
+			if err := ready(l); err != nil {
+				t.Errorf("%s, then a new minute: Ready = %v, want nil", name, err)
+			}
+		}
+	})
+}

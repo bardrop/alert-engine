@@ -38,13 +38,16 @@ CREATE TABLE IF NOT EXISTS symbol_state (
     state  TEXT NOT NULL           -- JSON
 );
 
--- Closed candles (bounded history per symbol and interval). Indicators are
--- rebuilt from these on start, so their internals are never stored.
-CREATE TABLE IF NOT EXISTS candles (
+-- Closed candles (bounded history per symbol and interval), 64 to a row:
+-- block is start / (64 * interval). candles packs each candle as three
+-- little-endian 8-byte values: start (unix ns), close (float64) and last, the
+-- unix ns of the price that set close (0 if unknown, from the API).
+-- Indicators are rebuilt from these on start, so their internals are never
+-- stored.
+CREATE TABLE IF NOT EXISTS candle_blocks (
     symbol   TEXT NOT NULL,
     interval TEXT NOT NULL,
-    start    INTEGER NOT NULL,
-    close    REAL NOT NULL,
-    last     INTEGER NOT NULL DEFAULT 0, -- unix ns of the price that set close; 0 if unknown (from the API)
-    PRIMARY KEY (symbol, interval, start)
-);
+    block    INTEGER NOT NULL,
+    candles  BLOB NOT NULL,
+    PRIMARY KEY (symbol, interval, block)
+) WITHOUT ROWID;

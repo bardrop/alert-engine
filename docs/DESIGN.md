@@ -124,18 +124,20 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
     - ROC = (close / close n candles ago − 1) × 100.
   - **Defaults** are the API's: rsi 14, macd 12/26/9, bbands 20/2/SMA.
   - **Readiness.** An indicator gives no value until it has enough candles (SMA after n, RSI after n+1). Until then the comparison is false.
-  - **History.** Each (symbol, interval) keeps 1,599 closed candles: the most any accepted indicator needs before its first value (MACD with slow and signal 800). So every indicator is ready again right after a restart, and a true rule does not fire a second time when its indicator comes back. A test checks every indicator against this bound. When the window slides past its bound, the indicators are rebuilt on it, so a running EMA reads the same as one rebuilt after a restart.
-  - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. With a long warm-up the seed's weight drops below 1e-15, so real symbols match the API whatever the seeding.
-  - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, 1,599 closed candles). Candles built from ticks that are newer than the API's last one are kept.
+  - **History.** A live (symbol, interval) keeps what its indicators need to be ready (`indicator.Need`): the window for SMA, BBands and ROC; for EMA, RSI and MACD, enough candles after the seed that its weight is under 1e-4 (EMA 9: 56, RSI 14: 145, MACD 12/26/9: 206). At most 1,599: MACD with slow and signal 800 needs that many before its first value. So every indicator is ready again right after a restart, and a true rule does not fire a second time when its indicator comes back. A test checks every indicator against its need. A new rule that needs more grows the series and warms it up again; when the last rule that needs it goes, it shrinks, and with no indicator left it goes. When the window slides past its bound, the indicators are rebuilt on it, so a running EMA reads the same as one rebuilt after a restart.
+  - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. After a warm-up the seed's weight is under 1e-4, so on real symbols the seeding barely moves the value.
+  - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, the closed candles the series needs; again only when a new rule needs more). Candles built from ticks that are newer than the API's last one are kept.
     - A failed fetch is tried again after 30 s, the wait doubling up to 10 min, 8 tries at most. A refused fetch (a 4xx but 429) is not tried again. Meanwhile the indicators warm from live candles.
     - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped, so it cannot close later with an old price.
   - `EVAL:` symbols never call the API. Instead, from their first tick they keep the last 1,599 closed candles of every supported stream interval. A new indicator replays that history, so it sees the same candles it would have seen had it existed from the start. *(Our call: this is what "handled the same way as WebSocket ticks" means when a rule is added mid-stream.)*
+  - **Drops.** A live symbol leaves memory and the database when its last rule goes. An `EVAL:` symbol with no rule leaves after a minute with no tick (`evalIdle`); only its last tick time stays, so an older tick is still refused. After 16,384 or more candles are dropped, the engine gives memory back to the OS and free pages back to the disk (`PRAGMA incremental_vacuum`), at most once a minute.
 - **`/eval/ticks`.** The engine first checks every tick in the request: symbols must start with `EVAL:`, prices must be above 0, and no tick may be before the last tick of its symbol (in the request or in saved state). If any tick fails, the reply is `400` and nothing is applied. Otherwise the engine applies the ticks, commits, and only then replies `200 {"accepted": N}`.
 - **Subscriptions.** The market worker keeps one WebSocket connection.
-  - Creating a stream rule on a new symbol subscribes it at once. Deleting the last rule on a symbol unsubscribes it at once, which frees its stream slot; then the symbols the feed refused are asked for again.
-  - Subscribes and unsubscribes go one at a time, at least 1 s apart: Twelve Data takes at most 100 client events a minute.
-  - It sends a heartbeat every 10 s. It reconnects with backoff (max 5 s) and resubscribes everything, the symbols the last connection had first: the feed takes a subscribe's symbols in order, up to the plan's limit.
-  - At process start it first closes every older connection of the key: a hard kill leaves a dead one that holds stream slots for half an hour or more. Twelve Data keeps at most 3 connections per key and closes the oldest when a 4th opens, so the worker opens 2 extra connections, then its own, then closes the 2. Symbols refused right after are asked again 5 s later, when the old slots are free.
+  - Creating a stream rule on a new symbol subscribes it at once. Deleting the last rule on a symbol unsubscribes it at once, which frees its stream slot; then the symbols the feed refused are asked for again. Every minute, up to 100 refused symbols are asked again too, and the rest if any get in: slots can free up outside the engine.
+  - Subscribes and unsubscribes go one at a time, at least 1 s apart, at most 100 symbols each: Twelve Data takes at most 100 client events a minute, and answers a small subscribe in a fraction of a second but a big one slowly or never.
+  - Symbols are asked for first come, first asked: by when their first rule came. The feed takes a subscribe's symbols in order, up to the plan's limit (about 500 per key). The engine adds rules oldest first at start, so after a restart the symbols that streamed before come first again.
+  - It sends a heartbeat every 10 s. A subscribe with no reply after 5 s gets a heartbeat as a probe: if that is answered too late or not at all, the connection has stalled and is replaced; while heartbeats are answered, the reply is waited for up to 60 s. It reconnects with backoff (max 5 s) and resubscribes everything, the symbols the last connection had first.
+  - At process start it first closes every older connection of the key: a hard kill leaves a dead one that holds stream slots for half an hour or more. Twelve Data keeps at most 3 connections per key and closes the oldest a moment after a 4th opens, so the worker opens 2 extra connections, then its own, and keeps the 2 open for 5 s before it closes them. Then the refused symbols are asked again. A later refusal that says the key is full ("no credits are left") starts the same sweep beside the live connection, at most once every 5 minutes, so slots a dead connection holds are freed whenever it happens.
 
 ## 9. Exactly-once (levels 2, 3)
 
@@ -150,7 +152,7 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
 ## 10. Restart (level 3)
 
 On start, the engine:
-1. Loads rules, `rule_state` and `symbol_state`.
+1. Loads rules, `rule_state` and `symbol_state`, and the saved candles of the symbols that rules read. Saved state of a symbol no rule reads is deleted (an `EVAL:` one keeps only its last tick time). A database from before `candle_blocks` is converted once.
 2. Builds the index.
 3. Starts HTTP.
 4. Connects the WebSocket and subscribes.
@@ -159,12 +161,13 @@ Restored state means an always-true rule stays `last = true` and does not fire a
 
 ## 11. Daily path (levels 1, 6, 7, 8)
 
-- **REST client.** Every call goes through a credit limiter per wall-clock minute. Each user of the API has its own: stream warm-ups, the daily worker, backtests and the news worker 140 a minute each, prices for the page 40 (600 of 610, 10 spare), so none can starve another. The budgets are named constants in `cmd/serve.go`. On `429`, every budget waits for the next minute, as the credits belong to the whole key (the limiters share a `market.Key`), and the client does not retry right away. A backtest has a trader waiting, so once its own budget is spent it may use what the daily and news budgets left that minute. At start, Twelve Data's own count of the minute (`/api_usage`) is set on the key, so a restart does not spend past the plan in the minute the old process left.
+- **REST client.** Every call goes through a credit limiter per wall-clock minute. Each user of the API has its own: stream warm-ups, the daily worker, backtests and the news worker 140 a minute each, prices for the page 40 (600 of 610, 10 spare), so none can starve another. The budgets are named constants in `cmd/serve.go`. On `429`, every budget waits for the next minute, as the credits belong to the whole key (the limiters share a `market.Key`), and the client does not retry right away. A backtest has a trader waiting, so once its own budget is spent it may use what the daily and news budgets left that minute. At start, Twelve Data's own count of the minute (`/api_usage`) is set on the key, and the key stops at 600, the budgets' sum, so a restart does not spend past the plan in the minute the old process left, and other callers of the key keep 10. A caller whose deadline comes before the next credit gets `market.ErrNoCredits` at once instead of waiting it out: `/quotes` then says the minute's credits are spent, and logs failed asks at most once a minute.
 - **One cache, shared calls.** All clients but the warm-ups share one `market.Cache`, so no answer is paid for twice. Each still spends from its own limiter.
   - A reply is reused for 10 minutes (`market.CacheTTL`), whichever client fetched it. Keys are path and query, never the API key, so they are safe to log.
   - A request in flight is shared, and a caller that leaves fails only itself. The request waits for a credit only while someone waits for it: if all callers leave before that, it stops and spends nothing, so asking and leaving at once cannot drain a budget, and a later caller starts a new request. Once its credit is spent, it finishes and fills the cache even if all have left. A caller that has already left starts no request.
   - History lengths are rounded up to 31, 101 or 1,001 rows, and each caller still gets exactly the rows it asked for. The daily worker fetches 31, so a backtest of up to 30 days reuses its reply.
-  - Warm-ups have no cache: each (symbol, interval) warms once per process, so a cached warm-up (~200 KB) is never read again.
+  - Warm-ups have no cache: each (symbol, interval) warms once per process (again only for more candles), so a cached warm-up (up to ~200 KB) is never read again.
+  - The cache holds at most 64 MB. Past that, expired replies go first, then the oldest.
 - **Backtest** (`GET .../backtest?days=N`):
   - Fetch the daily `time_series` (closed candles only: today's open candle is dropped). Fetch each daily indicator from its API endpoint with the same params, and each `field` endpoint once.
   - Evaluate day by day in date order. The day before the window only sets the starting state and emits nothing.
@@ -209,7 +212,10 @@ alerts       alert_id PK, user_id, rule_id, symbol, triggered_at, detected_at, v
              index (user_id, detected_at)
 rule_state   (rule_id, symbol) PK, state (json: last, fire_seq, prev values per comparison)
 symbol_state symbol PK, state (json: last tick, open candles, indicator state)
+candle_blocks (symbol, interval, block) PK, WITHOUT ROWID; candles (blob: 64 closed candles, 24 bytes each)
 ```
+
+The file uses 8 KiB pages and incremental auto-vacuum, so dropped candles give their pages back. Packing 64 candles to a row cut the file from 418 MB to 171 MB for 2,000 symbols, and a restart reads 4.4 million candles in 0.1 s.
 
 ## 13. API
 
@@ -225,7 +231,7 @@ Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` desc
 
 Requests are strict: an unknown field, a key in another case, a key sent twice, an unknown or repeated query parameter, or a body on `GET` or `DELETE` is a `400`. *(Why: each would otherwise be ignored without a word, and the client would think it was obeyed.)*
 
-Middleware, in order: recover (JSON 500), slog request log, a check that `GET`, `HEAD` and `DELETE` carry no body, request body limit. Each route lists the query parameters it takes. No auth: the task asks for public endpoints.
+Middleware, in order: a log line the first time each client IP (`Fly-Client-IP`) is seen since start (at most 10,000 kept, then the set is cleared), recover (JSON 500), slog request log (debug level, so `LOG_LEVEL=debug` shows every request; a 5xx is a warning and a handler error an error), a check that `GET`, `HEAD` and `DELETE` carry no body, request body limit. Each route lists the query parameters it takes. No auth: the task asks for public endpoints.
 
 ## 14. Code layout
 

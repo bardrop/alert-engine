@@ -21,7 +21,7 @@ go run . serve                  # or `make run`, which reads .env
 | `TWELVEDATA_API_KEY` | none | without it: no live feed, no daily or news data; `/eval/ticks` still works |
 | `TWELVEDATA_REST_URL` | `https://api.twelvedata.com` | REST base URL, for a simulator |
 | `TWELVEDATA_WS_URL` | `wss://ws.twelvedata.com/v1/quotes/price` | price stream URL, for a simulator |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`; a line per request is `debug` |
 
 ```sh
 make test     # go test -race ./...
@@ -77,13 +77,13 @@ These follow the organizers' answers in Slack.
   - It is not the current price. If it changed a closed candle, the symbol's rules are checked again at once, with the correction's arrival as `triggered_at`. A level that now holds fires. A cross does not: a correction changes the past, it is not a new crossing.
 - **A candle closes on the first tick of the next interval.** An interval with no ticks makes no candle, for live and `EVAL:` symbols alike. Twelve Data's `/time_series` does the same: it skips minutes with no trades (BRK.A 1min on 2026-12-11 has 23 such gaps).
 - **Crosses happen on the closing tick.** An indicator changes only when a candle closes. So `crosses_above` or `crosses_below` on an indicator is true only on the tick that closes the candle where it crossed, and false on the next ticks. Inside `all`, every other part must hold on that same tick.
-- **Warm-up.** A live (symbol, interval) with indicator rules gets its closed candles from `/time_series` once per process.
-  - It asks for 1,599 candles, enough for every indicator we accept (MACD at the largest periods).
+- **Warm-up.** A live (symbol, interval) with indicator rules gets its closed candles from `/time_series` once per process, and again only if a new rule needs more.
+  - It asks for as many candles as its indicators need to be ready (see "Memory" below): 56 for EMA 9, 206 for MACD 12/26/9, at most 1,599 (MACD at the largest periods).
   - A failed fetch is tried again after 30 s, with the wait doubling up to 10 min, 8 tries at most. A refused one (such as an unknown symbol) is not tried again.
   - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped.
   - A warm-up never fires. It only sets the values the next tick compares against, so a cross needs a real crossing after it.
   - `EVAL:` symbols get no warm-up: until an indicator has enough candles, every comparison with it is false.
-- **Restart.** Each commit saves what changed: the closed candles (the last 1,599 per symbol and interval), the open candles, and each symbol's last price and newest minute. So indicators are ready again at once. When the 1,599-candle window slides, the running indicators are rebuilt on it, so they read the same as after a restart.
+- **Restart.** Each commit saves what changed: the closed candles (as many per symbol and interval as its indicators need), the open candles, and each symbol's last price and newest minute. So indicators are ready again at once. When the window slides, the running indicators are rebuilt on it, so they read the same as after a restart.
 
 ## How credits are spent
 
@@ -94,18 +94,19 @@ No answer is paid for twice. All budgets but the warm-ups share one cache:
 - A request still in flight is shared. If 50 users backtest the same rule at once, they pay once. A caller that leaves does not fail the others.
 - A request spends its credit only while someone waits for it. If all callers leave before that, it stops, so asking and leaving at once cannot drain a budget. Once the credit is spent, the reply is cached even if all have left.
 - History lengths are rounded up to 31, 101 or 1,001 rows, so nearby lengths share one reply. The daily worker fetches 31, so a backtest of up to 30 days costs nothing while its data is fresh.
-- Warm-ups skip the cache: each one is read once, and at ~200 KB each they would only push out replies that get reused.
+- Warm-ups skip the cache: each one is read once, and at up to ~200 KB each they would only push out replies that get reused.
+- The cache holds at most 64 MB. Past that, expired replies go first, then the oldest.
 - Press releases are never cached: news must stay fresh.
 
 | Budget | A minute | Spends on |
 | --- | --- | --- |
-| Stream warm-ups | 140 | One `/time_series` call (1,599 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once; at most 8 tries if it fails. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
+| Stream warm-ups | 140 | One `/time_series` call per live (symbol, interval) that has indicator rules, for the candles they need (at most 1,599), once per process and again only when a new rule needs more; at most 4 at once; at most 8 tries if it fails. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
 | Daily worker | 140 | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 75 min: an hour for a daylight saving shift, plus 10 min so a cached reply is never from before the close), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
 | News worker | 140 | One `/press_releases` call per symbol about once a minute, shared by all news rules on it (more pages only when a page is full). With more than 140 symbols the interval grows: 1,000 symbols are asked about every 7 minutes. |
 | Backtests | 140 | At most `symbols × (1 + indicators + endpoints)` per request, and at most 100 (else `400` with the count). Anything already in the shared cache or in flight is free. |
-| Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. `EVAL:` symbols never call the API: only their last tick counts. |
+| Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. When the minute's credits are spent, it answers at once with that reason instead of waiting. `EVAL:` symbols never call the API: only their last tick counts. |
 
-On `429` the client marks the minute as spent for every budget, because the credits belong to the whole key, and waits for the next minute before it retries (at most twice). It never retries right away. At start, Twelve Data's own count of the current minute (`/api_usage`, 1 credit) caps the key, so a restart does not run into `429`s. A backtest whose budget is spent may use what the daily and news budgets left that minute.
+On `429` the client marks the minute as spent for every budget, because the credits belong to the whole key, and waits for the next minute before it retries (at most twice). It never retries right away. At start, Twelve Data's own count of the current minute (`/api_usage`, 1 credit) is set on the key, and the key stops at 600, the budgets' sum, so a restart does not run into `429`s and other callers of the key keep 10. A backtest whose budget is spent may use what the daily and news budgets left that minute.
 
 ## Level 5: load numbers
 
@@ -120,7 +121,28 @@ On `429` the client marks the minute as spent for every budget, because the cred
 | Alert latency (`detected_at − triggered_at`) | p50 1 ms, p99 4 ms, max 6 ms |
 | Memory (RSS) | 15.8 MB empty, 33.5 MB with the rules, 44.7 MB after the run |
 
-Memory is bounded by design: at most 1,599 closed candles per (symbol, interval) (the bound was 500 when these runs were made), one indicator instance per (symbol, interval, name, params), and a bounded event channel. Two more runs of 1,000,000 ticks each on the same server added only 0.9 MB and then 0.45 MB (p99 23.9 ms and 27.4 ms, 0 duplicates).
+Two more runs of 1,000,000 ticks each on the same server added only 0.9 MB and then 0.45 MB (p99 23.9 ms and 27.4 ms, 0 duplicates).
+
+### Memory
+
+Memory is bounded by design:
+- A live (symbol, interval) keeps only the closed candles its indicators need to be ready: the window for SMA, BBands and ROC; for EMA, RSI and MACD, enough candles after the seed that its weight is under 1e-4. At most 1,599. A candle takes 24 bytes.
+- An `EVAL:` symbol keeps up to 1,599 closed candles of each of the 8 stream intervals, so a rule added later can replay them.
+- A symbol leaves memory and the database when its last rule goes. An `EVAL:` symbol with no rule leaves after a minute with no tick. Only its last tick time stays (about 100 bytes), so an older tick is still refused.
+- After big drops, memory goes back to the OS and free pages back to the disk, at most once a minute.
+- One indicator instance per (symbol, interval, name, params), a bounded event channel, and a REST cache of at most 64 MB.
+- At start, only the symbols that rules read are loaded. Candles are saved 64 to a row, so few rows are read.
+
+A memory test on a laptop: `EVAL:` symbols, each with one RSI rule on 1min and 1,650 minutes of ticks, so each 1min series is full. Then every rule is deleted, then `kill -9` and a restart.
+
+| Step | Before these changes | Now |
+| --- | --- | --- |
+| 1,000 symbols | RSS 343 MB, database 220 MB | RSS 188 MB, database 103 MB |
+| 2,000 symbols | RSS 724 MB, database 418 MB | RSS 329 MB, database 171 MB |
+| All rules deleted | RSS 755 MB | Go heap 25 MB, macOS footprint 78 MB (RSS still shows 345 MB: macOS counts freed pages until it needs them) |
+| Restart | listening after 2.2 s, RSS 517 MB, database 421 MB | listening after 0.1 s, RSS 66 MB, database 4 MB |
+
+With all 2,000 rules kept, a restart loads the 4.4 million saved candles in 0.1 s and listens after 0.3 s.
 
 ## Level 8: news
 

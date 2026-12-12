@@ -22,6 +22,7 @@ const (
 	missTTL     = 10 * time.Minute // a symbol the API does not know is not asked for again before this
 	askTimeout  = 3 * time.Second  // the page never waits longer for the API
 	asksAtATime = 4
+	warnEvery   = time.Minute // failed asks are logged at most this often
 )
 
 // Live gives the engine's last committed tick of a symbol: *engine.Engine in the app.
@@ -49,8 +50,10 @@ type Service struct {
 	log  *slog.Logger
 	asks singleflight.Group // one API call per symbol at a time
 
-	mu     sync.Mutex
-	misses map[string]refusal // symbols the API refused lately
+	mu      sync.Mutex
+	misses  map[string]refusal // symbols the API refused lately
+	warned  time.Time          // when a failed ask was last logged
+	skipped int                // failed asks not logged since then
 }
 
 // refusal is when the API refused a symbol, and its reason.
@@ -75,6 +78,7 @@ var (
 	errNoEvalTick = errors.New("no tick yet; EVAL: symbols get prices only from POST /eval/ticks")
 	errNoAnswer   = fmt.Errorf("market data did not answer within %v; retry in a few seconds", askTimeout)
 	errFailed     = errors.New("market data failed; retry in a few seconds")
+	errNoCredits  = errors.New("no credits left for prices this minute; retry next minute")
 )
 
 // Quotes returns the latest price of each symbol it can find, in the order
@@ -144,7 +148,7 @@ func (s *Service) ask(ctx context.Context, symbol string) (Quote, error) {
 			msg, _ := apiMessage(err)
 			s.miss(symbol, msg)
 		case err != nil: // the client sees only "market data failed"
-			s.log.Warn("price ask failed", "symbol", symbol, "err", err)
+			s.warn(symbol, err)
 		}
 		return Quote{symbol, p, asOf}, err
 	})
@@ -159,11 +163,29 @@ func (s *Service) ask(ctx context.Context, symbol string) (Quote, error) {
 	}
 }
 
+// warn logs a failed ask at most once every warnEvery, with how many it
+// skipped since the last line: when the credits are spent, asks fail by the
+// thousand and one line says it.
+func (s *Service) warn(symbol string, err error) {
+	s.mu.Lock()
+	if !s.warned.IsZero() && time.Since(s.warned) < warnEvery {
+		s.skipped++
+		s.mu.Unlock()
+		return
+	}
+	skipped := s.skipped
+	s.warned, s.skipped = time.Now(), 0
+	s.mu.Unlock()
+	s.log.Warn("price ask failed", "symbol", symbol, "err", err, "skipped", skipped)
+}
+
 // why is the reason a client sees for a failed ask. Only Twelve Data's own
 // words pass through: other error text can name hosts and addresses.
 func why(err error) error {
 	msg, fromAPI := apiMessage(err)
 	switch {
+	case errors.Is(err, market.ErrNoCredits):
+		return errNoCredits
 	case errors.Is(err, context.DeadlineExceeded): // the ask's own time ran out
 		return errNoAnswer
 	case market.Rejected(err):

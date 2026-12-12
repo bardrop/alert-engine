@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"maps"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -12,8 +14,10 @@ import (
 
 	"github.com/bardrop/alert-engine/app/alert"
 	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/indicator"
 	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
+	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
 )
 
@@ -22,7 +26,8 @@ const (
 	maxBatch       = 1000 // events applied per commit
 	warmUpsAtATime = 4    // concurrent warm-up fetches
 	maxWarmRetry   = 10 * time.Minute
-	maxWarmTries   = 8 // about 35 min of tries, as the wait doubles from 30 s up to maxWarmRetry
+	maxWarmTries   = 8           // about 35 min of tries, as the wait doubles from 30 s up to maxWarmRetry
+	evalIdle       = time.Minute // an EVAL: symbol with no rule and no tick this long is dropped
 )
 
 // History gives closed candles to warm up live symbols' indicators:
@@ -52,17 +57,27 @@ type Engine struct {
 	problems rule.ProblemSet // what keeps rules from working, for GET /rules
 
 	// Owned by the loop goroutine (and by Load, before Run starts).
-	symbols map[string]*symbol
-	slots   map[string][]*slot // by rule ID
-	warming map[string]bool    // "symbol interval" pairs with a warm-up requested
+	symbols  map[string]*symbol
+	slots    map[string][]*slot  // by rule ID
+	warming  map[string]int      // the most candles asked by a warm-up, by "symbol interval"
+	idle     map[string]*symbol  // EVAL: symbols with no rule: dropped after evalIdle with no tick
+	evalLast map[string]tickMark // when dropped EVAL: symbols last ticked
+	freed    int                 // candles dropped since memory last went back to the OS
+	freedAt  time.Time           // when memory last went back
+
+	now       func() time.Time                     // the wall clock; tests stop it
+	freeOS    func()                               // gives freed memory back to the OS
+	rebuild   func(context.Context, *sql.DB) error // gives an old database file the new settings
+	freeAfter int                                  // candles dropped before memory goes back to the OS
+	idleEvery time.Duration                        // how often the loop looks for idle EVAL: symbols
 }
 
-// New returns an Engine that stores into db, subscribes feed to the live
+// New returns an Engine that stores into conn, subscribes feed to the live
 // symbols of its rules and warms their indicators up from hist.
-func New(db *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
+func New(conn *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 	warmCtx, warmCancel := context.WithCancel(context.Background())
 	return &Engine{
-		repo:       &repository{db: db, alerts: alert.NewRepository(db)},
+		repo:       &repository{db: conn, alerts: alert.NewRepository(conn)},
 		feed:       feed,
 		hist:       hist,
 		log:        log,
@@ -75,47 +90,156 @@ func New(db *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 		prices:     map[string]quote{},
 		symbols:    map[string]*symbol{},
 		slots:      map[string][]*slot{},
-		warming:    map[string]bool{},
+		warming:    map[string]int{},
+		idle:       map[string]*symbol{},
+		evalLast:   map[string]tickMark{},
+		now:        time.Now,
+		freeOS:     debug.FreeOSMemory,
+		rebuild:    db.Rebuild,
+		freeAfter:  1 << 14,
+		idleEvery:  5 * time.Second,
 	}
 }
 
-// Load restores the saved state and indexes the stream rules. Call it once,
-// before Run.
+// Load restores the saved state of the symbols the rules read and indexes
+// the rules. The saved rows of other symbols go; an EVAL: one keeps its last
+// tick time. Call it once, before Run.
 func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
+	start, step := time.Now(), time.Now()
+	took := func() int64 { // ms since the last step
+		ms := time.Since(step).Milliseconds()
+		step = time.Now()
+		return ms
+	}
+	keep := keepsOf(rules)
+	names := slices.Sorted(maps.Keys(keep))
+	if _, err := e.repo.convertCandles(ctx, names, keep); err != nil {
+		return fmt.Errorf("convert candles: %w", err)
+	}
+	// The rebuild only shrinks the file and speeds up reads: a file that
+	// keeps its old settings still works, so a failure must not stop every
+	// boot. It is tried again at the next one.
+	if err := e.rebuild(ctx, e.repo.db); err != nil {
+		e.log.Warn("could not rebuild the database file; it keeps its old settings", "err", err)
+	}
+	convertMS := took()
 	saved, err := e.repo.loadSymbols(ctx)
 	if err != nil {
 		return err
 	}
+	b := &batch{}
 	for name, st := range saved {
-		s := e.symbol(name)
-		s.price, s.time, s.minute = st.Price, fromUnixNano(st.Time), fromUnixNano(st.Minute)
-		if s.ticked = st.Time > 0; s.ticked {
-			e.prices[name] = quote{price: s.price, at: s.time}
-		}
-		for interval, c := range st.Open {
-			s.ensureSeries(interval).open = &candle{start: time.Unix(0, c.Start).UTC(), close: c.Close, last: fromUnixNano(c.Last)}
-		}
+		e.restore(name, st, keep[name], b)
 	}
-	if err := e.repo.loadCandles(ctx, func(name, interval string, c candle) {
-		sr := e.symbol(name).ensureSeries(interval)
-		sr.closed = append(sr.closed, c)
+	symbolsMS := took()
+	candles := 0
+	if err := e.repo.loadCandles(ctx, names, func(name, interval string, rows [][]byte) error {
+		n := keep[name][interval]
+		if n == 0 { // no rule reads it any more
+			b.dropSeries(name, interval)
+			return nil
+		}
+		cs, cut, err := unpackTail(rows, n)
+		if err != nil {
+			return err
+		}
+		candles += len(cs)
+		s := e.symbol(name)
+		sr := s.ensureSeries(interval)
+		sr.keep, sr.closed = n, cs
+		if cut { // the older saved candles go at the first commit
+			sr.trimmed = true
+			b.touchSymbol(s)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	for _, s := range e.symbols {
-		for _, sr := range s.series {
-			sr.closed = sr.closed[max(0, len(sr.closed)-maxCandles):]
-		}
-	}
+	candlesMS := took()
 	states, err := e.repo.loadRuleStates(ctx)
 	if err != nil {
 		return err
 	}
+	statesMS := took()
 	for i := range rules {
 		e.addRule(&rules[i], states)
 	}
-	e.log.Info("engine loaded", "rules", len(e.slots), "symbols", len(e.symbols))
+	e.warmLive(names)
+	rulesMS := took()
+	deleted := len(b.dropped) > 0 || len(b.series) > 0
+	if err := e.flush(ctx, b); err != nil {
+		return err
+	}
+	if deleted {
+		if err := e.repo.vacuum(ctx); err != nil {
+			e.log.Warn("vacuum failed", "err", err)
+		}
+	}
+	e.log.Info("engine loaded", "rules", len(e.slots), "symbols", len(e.symbols), "candles", candles,
+		"convert_ms", convertMS, "symbols_ms", symbolsMS, "candles_ms", candlesMS, "rule_states_ms", statesMS,
+		"rules_ms", rulesMS, "save_ms", took(), "total_ms", time.Since(start).Milliseconds())
 	return nil
+}
+
+// restore loads the saved state of a symbol a rule reads (keep is what its
+// series keep). Another symbol is not loaded and its rows go; an EVAL: one
+// keeps its last tick time.
+func (e *Engine) restore(name string, st symbolState, keep map[string]int, b *batch) {
+	if keep == nil {
+		switch {
+		case !strings.HasPrefix(name, EvalPrefix) || st.Time == 0:
+			b.dropped = append(b.dropped, dropped{name: name})
+		case st.NoPrice: // dropped before: its row is just its last tick time
+			e.evalLast[name] = tickMark{time: fromUnixNano(st.Time), minute: fromUnixNano(st.Minute)}
+		default:
+			mark := tickMark{time: fromUnixNano(st.Time), minute: fromUnixNano(st.Minute)}
+			e.evalLast[name] = mark
+			b.dropped = append(b.dropped, dropped{name: name, last: &mark})
+		}
+		return
+	}
+	s := e.symbol(name)
+	s.time, s.minute = fromUnixNano(st.Time), fromUnixNano(st.Minute)
+	if st.NoPrice {
+		return
+	}
+	s.price = st.Price
+	if s.ticked = st.Time > 0; s.ticked {
+		e.prices[name] = quote{price: s.price, at: s.time}
+	}
+	for interval, c := range st.Open {
+		if keep[interval] > 0 {
+			s.ensureSeries(interval).open = &candle{start: c.Start, close: c.Close, last: c.Last}
+		}
+	}
+}
+
+// keepsOf is how many closed candles each series of the rules' symbols
+// keeps, by symbol and interval: what addRule sizes them to.
+func keepsOf(rules []rule.Rule) map[string]map[string]int {
+	keep := map[string]map[string]int{}
+	for _, r := range rules {
+		if r.Kind != condition.Stream {
+			continue
+		}
+		for _, name := range r.Symbols {
+			k := keep[name]
+			if k == nil {
+				k = map[string]int{}
+				keep[name] = k
+			}
+			if strings.HasPrefix(name, EvalPrefix) {
+				for _, interval := range condition.StreamIntervals() {
+					k[interval] = maxCandles
+				}
+			}
+			for _, spec := range r.Parsed.Indicators {
+				need, _ := indicator.Need(spec.Name, spec.Params) // a bad spec gets no indicator: addRule logs it
+				k[spec.Interval] = max(k[spec.Interval], need)
+			}
+		}
+	}
+	return keep
 }
 
 // Run is the loop. It blocks for one event, drains up to maxBatch more,
@@ -125,6 +249,8 @@ func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
 func (e *Engine) Run(ctx context.Context) error {
 	defer close(e.done)
 	defer e.warmCancel()
+	idle := time.NewTicker(e.idleEvery)
+	defer idle.Stop()
 	b := &batch{}
 	for {
 		select {
@@ -132,6 +258,8 @@ func (e *Engine) Run(ctx context.Context) error {
 			return nil
 		case ev := <-e.events:
 			ev.apply(e, b)
+		case <-idle.C:
+			e.dropIdle(b)
 		}
 	drain:
 		for range maxBatch - 1 {
@@ -146,7 +274,22 @@ func (e *Engine) Run(ctx context.Context) error {
 		if err := e.flush(context.WithoutCancel(ctx), b); err != nil {
 			return err
 		}
+		e.giveBack(context.WithoutCancel(ctx))
 	}
+}
+
+// giveBack hands memory back to the OS, and free pages back to the file
+// system, after big drops, at most once a minute: the heap and the file
+// shrink when rules go.
+func (e *Engine) giveBack(ctx context.Context) {
+	if e.freed < e.freeAfter || e.now().Sub(e.freedAt) < time.Minute {
+		return
+	}
+	e.freed, e.freedAt = 0, e.now()
+	if err := e.repo.vacuum(ctx); err != nil {
+		e.log.Warn("vacuum failed", "err", err)
+	}
+	go e.freeOS()
 }
 
 // quote is a symbol's price and the time of its tick.
@@ -233,6 +376,7 @@ type (
 	}
 	warmUp struct {
 		symbol, interval string
+		n                int // candles asked
 		candles          []candle
 	}
 )
@@ -242,22 +386,28 @@ func (t liveTick) apply(e *Engine, b *batch) { e.tick(Tick(t), b) }
 func (r ruleAdded) apply(e *Engine, _ *batch) {
 	x := rule.Rule(r)
 	e.addRule(&x, nil)
+	e.warmLive(x.Symbols)
 }
 
 // apply stops evaluating the rule. A live symbol left without rules is
-// dropped from the feed, and its warm-ups are forgotten: if a rule needs it
-// again, its candles may have a hole, so they are fetched again.
-func (r ruleRemoved) apply(e *Engine, _ *batch) {
+// dropped, from the feed too: if a rule needs it again, its candles may have
+// a hole, so they are fetched again. An EVAL: symbol left without rules is
+// dropped once idle. On the other symbols, what no rule reads any more goes.
+func (r ruleRemoved) apply(e *Engine, b *batch) {
 	var unused []string
 	for _, sl := range e.slots[r.ID] {
 		sl.removed = true
 		s := sl.sym
 		s.slots = slices.DeleteFunc(s.slots, func(x *slot) bool { return x == sl })
-		if len(s.slots) == 0 && !strings.HasPrefix(s.name, EvalPrefix) {
+		switch {
+		case len(s.slots) > 0:
+			e.prune(s, b)
+		case s.eval:
+			e.prune(s, b)
+			e.watchIdle(s)
+		default:
 			unused = append(unused, s.name)
-			for interval := range s.series {
-				delete(e.warming, s.name+" "+interval)
-			}
+			e.drop(s, b)
 		}
 	}
 	delete(e.slots, r.ID)
@@ -266,12 +416,97 @@ func (r ruleRemoved) apply(e *Engine, _ *batch) {
 	}
 }
 
+// watchIdle starts the idle minute of an EVAL: symbol with no rule.
+func (e *Engine) watchIdle(s *symbol) {
+	s.seen = e.now()
+	e.idle[s.name] = s
+}
+
+// dropIdle drops the EVAL: symbols that had no rule and no tick for
+// evalIdle.
+func (e *Engine) dropIdle(b *batch) {
+	now := e.now()
+	for name, s := range e.idle {
+		switch {
+		case len(s.slots) > 0:
+			delete(e.idle, name) // a rule came
+		case now.Sub(s.seen) >= evalIdle:
+			e.drop(s, b)
+		}
+	}
+}
+
+// drop forgets a symbol no rule reads: its candles, indicators, price and
+// problems, in memory now and in the database at the commit. An EVAL:
+// symbol keeps its last tick time, so an older tick is still out of order.
+func (e *Engine) drop(s *symbol, b *batch) {
+	s.dropped = true
+	delete(e.symbols, s.name)
+	delete(e.idle, s.name)
+	for interval, sr := range s.series {
+		delete(e.warming, s.name+" "+interval)
+		e.freed += cap(sr.closed)
+	}
+	e.problems.Replace(s.name, nil)
+	gone := dropped{name: s.name}
+	if s.eval && !s.time.IsZero() {
+		gone.last = &tickMark{time: s.time, minute: s.minute}
+		e.evalLast[s.name] = *gone.last
+	}
+	b.dropped = append(b.dropped, gone)
+}
+
+// prune drops the indicator instances no rule on the symbol reads. A live
+// series left without any goes, with its saved candles; the others keep only
+// what their indicators still need. EVAL: series stay: they keep maxCandles
+// for rules added later.
+func (e *Engine) prune(s *symbol, b *batch) {
+	used := map[string]bool{} // by interval + " " + instance key
+	for _, sl := range s.slots {
+		for _, spec := range sl.rule.Parsed.Indicators {
+			used[spec.Interval+" "+instanceKey(spec)] = true
+		}
+	}
+	for interval, sr := range s.series {
+		for key := range sr.inds {
+			if !used[interval+" "+key] {
+				delete(sr.inds, key)
+			}
+		}
+		if s.eval {
+			continue
+		}
+		key := s.name + " " + interval
+		if len(sr.inds) == 0 {
+			delete(s.series, interval)
+			delete(e.warming, key)
+			e.problems.Clear(s.name, historyTopic(interval))
+			e.freed += cap(sr.closed)
+			b.dropSeries(s.name, interval)
+			continue
+		}
+		if cut := sr.resize(sr.need()); cut > 0 {
+			e.freed += cut
+			b.touchSymbol(s)
+		}
+		// A warm-up for more is cut to keep: a bigger need fetches again.
+		e.warming[key] = min(e.warming[key], sr.keep)
+	}
+}
+
 // apply replaces the history with the API's. The indicators jump, but no
 // candle closed: each rule on the symbol judges its next cross from the new
-// values (Rebase), so a warm-up never fires a cross by itself.
+// values (Rebase), so a warm-up never fires a cross by itself. It is dropped
+// if no rule reads the series any more, or if a warm-up for more candles
+// came first.
 func (w warmUp) apply(e *Engine, b *batch) {
-	s := e.symbol(w.symbol)
-	s.ensureSeries(w.interval).warm(w.candles)
+	s := e.symbols[w.symbol]
+	if s == nil || s.series[w.interval] == nil || w.n < s.series[w.interval].warmed {
+		return
+	}
+	sr := s.series[w.interval]
+	sr.warmed = w.n
+	sr.warm(w.candles)
 	b.touchSymbol(s)
 	env := streamEnv{s}
 	for _, sl := range s.slots {
@@ -293,7 +528,8 @@ func (req *evalTicks) apply(e *Engine, b *batch) {
 }
 
 // checkEval rejects the whole request if any tick is not for an EVAL: symbol
-// or is older than the symbol's previous tick (in this request or saved).
+// or is older than the symbol's previous tick (in this request or saved,
+// also of a dropped symbol).
 func (e *Engine) checkEval(ticks []Tick) error {
 	last := map[string]time.Time{}
 	for i, t := range ticks {
@@ -303,8 +539,12 @@ func (e *Engine) checkEval(ticks []Tick) error {
 				i, t.Symbol, EvalPrefix)}
 		}
 		prev, seen := last[t.Symbol]
-		if s := e.symbols[t.Symbol]; !seen && s != nil && s.ticked {
-			prev, seen = s.time, true
+		if !seen {
+			if s := e.symbols[t.Symbol]; s != nil && !s.time.IsZero() {
+				prev, seen = s.time, true
+			} else if m, ok := e.evalLast[t.Symbol]; ok {
+				prev, seen = m.time, true
+			}
 		}
 		if seen && t.Time.Before(prev) {
 			return &ValidationError{fmt.Sprintf(
@@ -321,7 +561,16 @@ func (e *Engine) checkEval(ticks []Tick) error {
 // candle but is not the current price. The rules are rechecked only if it
 // changed the candles, with crosses held false, as no candle closed.
 func (e *Engine) tick(t Tick, b *batch) {
-	s := e.symbol(t.Symbol)
+	s := e.symbols[t.Symbol]
+	if s == nil {
+		if !strings.HasPrefix(t.Symbol, EvalPrefix) {
+			return // a live symbol no rule reads any more: a tick on the way
+		}
+		s = e.symbol(t.Symbol)
+	}
+	if len(s.slots) == 0 {
+		e.watchIdle(s)
+	}
 	m := t.minute()
 	late := s.ticked && m.Before(s.minute)
 	corrected := false
@@ -361,7 +610,9 @@ func (e *Engine) tick(t Tick, b *batch) {
 }
 
 // addRule indexes a stream rule on each of its symbols, with saved state
-// when there is some, and subscribes the live ones.
+// when there is some, and subscribes the live ones. A live series grows to
+// what its indicators need; it never shrinks here, as Load sized it for all
+// its rules before the first one is added.
 func (e *Engine) addRule(r *rule.Rule, saved map[stateKey]condition.State) {
 	if r.Kind != condition.Stream || e.slots[r.ID] != nil {
 		return
@@ -372,17 +623,18 @@ func (e *Engine) addRule(r *rule.Rule, saved map[stateKey]condition.State) {
 		sl := &slot{rule: r, sym: s, st: saved[stateKey{r.ID, name}]}
 		s.slots = append(s.slots, sl)
 		e.slots[r.ID] = append(e.slots[r.ID], sl)
-		isLive := !strings.HasPrefix(name, EvalPrefix)
 		for _, spec := range r.Parsed.Indicators {
 			if err := s.ensureSeries(spec.Interval).ensure(spec); err != nil {
 				e.log.Error("indicator", "rule", r.ID, "symbol", name, "err", err)
 			}
-			if isLive {
-				e.requestWarmUp(name, spec.Interval)
-			}
 		}
-		if isLive {
-			live = append(live, name)
+		if s.eval {
+			continue
+		}
+		live = append(live, name)
+		for _, spec := range r.Parsed.Indicators {
+			sr := s.series[spec.Interval]
+			sr.resize(max(sr.keep, sr.need()))
 		}
 	}
 	if len(live) > 0 {
@@ -390,16 +642,32 @@ func (e *Engine) addRule(r *rule.Rule, saved map[stateKey]condition.State) {
 	}
 }
 
+// warmLive asks for the warm-ups the series of the live symbols need.
+func (e *Engine) warmLive(names []string) {
+	for _, name := range names {
+		if s := e.symbols[name]; s != nil && !s.eval {
+			for interval, sr := range s.series {
+				e.requestWarmUp(name, interval, sr.keep)
+			}
+		}
+	}
+}
+
 // symbol returns the state of a symbol, creating it. EVAL: symbols build
 // candles for every interval from their first tick, so a rule added later
-// reads indicators over all the ticks sent so far.
+// reads indicators over all the ticks sent so far. One dropped before gets
+// its last tick time back, with no price.
 func (e *Engine) symbol(name string) *symbol {
 	s := e.symbols[name]
 	if s == nil {
 		s = newSymbol(name)
-		if strings.HasPrefix(name, EvalPrefix) {
+		if s.eval {
 			for _, interval := range condition.StreamIntervals() {
 				s.ensureSeries(interval)
+			}
+			if m, ok := e.evalLast[name]; ok {
+				s.time, s.minute = m.time, m.minute
+				delete(e.evalLast, name)
 			}
 		}
 		e.symbols[name] = s
@@ -407,30 +675,31 @@ func (e *Engine) symbol(name string) *symbol {
 	return s
 }
 
-// requestWarmUp fetches closed candles for a live (symbol, interval) once per
-// process, off the loop. They arrive as a warmUp event. Meanwhile the
-// indicators warm from live candles.
-func (e *Engine) requestWarmUp(symbol, interval string) {
+// requestWarmUp fetches the newest n closed candles of a live (symbol,
+// interval) off the loop, unless n or more were asked already: once per
+// process, and again when the series needs more. They arrive as a warmUp
+// event. Meanwhile the indicators warm from live candles.
+func (e *Engine) requestWarmUp(symbol, interval string, n int) {
 	key := symbol + " " + interval
-	if e.warming[key] {
+	if e.warming[key] >= n {
 		return
 	}
-	e.warming[key] = true
-	go e.warmUp(symbol, interval)
+	e.warming[key] = n
+	go e.warmUp(symbol, interval, n)
 }
 
 // warmUp fetches until it works, waiting longer after each failure. It stops
 // if the API refuses the request (such as an unknown symbol), as asking again
 // gets the same answer, and after maxWarmTries, so a broken pair spends a
 // bounded number of credits.
-func (e *Engine) warmUp(symbol, interval string) {
+func (e *Engine) warmUp(symbol, interval string, n int) {
 	wait := e.warmRetry
 	for try := 1; ; try++ {
-		candles, err := e.fetchCandles(symbol, interval)
+		candles, err := e.fetchCandles(symbol, interval, n)
 		switch {
 		case err == nil:
 			e.problems.Clear(symbol, historyTopic(interval))
-			_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, candles: candles})
+			_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, n: n, candles: candles})
 			return
 		case e.warmCtx.Err() != nil:
 			return
@@ -451,21 +720,22 @@ func (e *Engine) warmUp(symbol, interval string) {
 	}
 }
 
-// fetchCandles gets the closed candles, holding one of the warm-up slots.
-func (e *Engine) fetchCandles(symbol, interval string) ([]candle, error) {
+// fetchCandles gets the newest n closed candles, holding one of the warm-up
+// slots.
+func (e *Engine) fetchCandles(symbol, interval string, n int) ([]candle, error) {
 	select {
 	case e.warmSlots <- struct{}{}:
 		defer func() { <-e.warmSlots }()
 	case <-e.warmCtx.Done():
 		return nil, e.warmCtx.Err()
 	}
-	got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, maxCandles)
+	got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, n)
 	if err != nil {
 		return nil, err
 	}
 	candles := make([]candle, len(got))
 	for i, c := range got {
-		candles[i] = candle{start: c.Start.UTC(), close: c.Close}
+		candles[i] = candle{start: c.Start.UnixNano(), close: c.Close}
 	}
 	return candles, nil
 }
@@ -476,7 +746,25 @@ type batch struct {
 	slots   []*slot
 	symbols []*symbol
 	waiters []*evalTicks
+	series  []seriesKey // series dropped: their saved candles go
+	dropped []dropped   // symbols dropped: their saved rows go
 }
+
+type seriesKey struct{ symbol, interval string }
+
+func (b *batch) dropSeries(symbol, interval string) {
+	b.series = append(b.series, seriesKey{symbol, interval})
+}
+
+// dropped is a symbol gone from memory. An EVAL: one keeps its last tick
+// time.
+type dropped struct {
+	name string
+	last *tickMark // nil: nothing is kept
+}
+
+// tickMark is when an EVAL: symbol last ticked.
+type tickMark struct{ time, minute time.Time }
 
 func (b *batch) touchSlot(sl *slot) {
 	if !sl.dirty {
@@ -495,7 +783,7 @@ func (b *batch) touchSymbol(s *symbol) {
 // flush commits the batch, answers the eval callers and resets the batch.
 func (e *Engine) flush(ctx context.Context, b *batch) error {
 	var err error
-	if len(b.slots) > 0 || len(b.symbols) > 0 || len(b.alerts) > 0 {
+	if len(b.slots) > 0 || len(b.symbols) > 0 || len(b.alerts) > 0 || len(b.series) > 0 || len(b.dropped) > 0 {
 		err = e.repo.commit(ctx, b)
 	}
 	for _, w := range b.waiters {
@@ -508,12 +796,15 @@ func (e *Engine) flush(ctx context.Context, b *batch) error {
 		sl.dirty = false
 	}
 	e.pricesMu.Lock()
+	for _, d := range b.dropped {
+		delete(e.prices, d.name)
+	}
 	for _, s := range b.symbols {
 		s.dirty = false
 		for _, sr := range s.series {
 			sr.committed()
 		}
-		if s.ticked {
+		if s.ticked && !s.dropped {
 			e.prices[s.name] = quote{price: s.price, at: s.time}
 		}
 	}
@@ -521,6 +812,12 @@ func (e *Engine) flush(ctx context.Context, b *batch) error {
 	if len(b.alerts) > 0 {
 		e.log.Info("alerts", "count", len(b.alerts))
 	}
+	// The arrays are reused, so clear them first: an old pointer there would
+	// keep a dropped symbol and its candles, or an answered request and its
+	// ticks, in memory.
+	clear(b.slots)
+	clear(b.symbols)
+	clear(b.waiters)
 	*b = batch{alerts: b.alerts[:0], slots: b.slots[:0], symbols: b.symbols[:0], waiters: b.waiters[:0]}
 	return nil
 }

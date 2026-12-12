@@ -401,6 +401,13 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, ti
 		return e.body, e.sent, nil
 	}
 	if isNew {
+		// The flight waits for a credit as long as a caller waits for it, so
+		// a caller that cannot wait for the next one ends it at once.
+		if err := c.lim.Ready(ctx); err != nil {
+			err = wrap(path, q.Get("symbol"), err)
+			c.cache.land(key, f, entry{}, err)
+			return nil, time.Time{}, err
+		}
 		go func() {
 			body, sent, err := c.request(f.ctx, context.WithoutCancel(f.ctx), path, q)
 			c.cache.land(key, f, entry{body: body, sent: sent}, err)

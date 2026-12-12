@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"time"
 
 	"github.com/bardrop/alert-engine/app/condition"
@@ -10,6 +11,7 @@ import (
 // symbol is the loop's state for one instrument.
 type symbol struct {
 	name   string
+	eval   bool // an EVAL: symbol, fed only by POST /eval/ticks
 	price  float64
 	time   time.Time          // when the last price arrived
 	minute time.Time          // the newest minute seen; a price for an older one is late
@@ -17,18 +19,26 @@ type symbol struct {
 	series map[string]*series // candles and indicators, by interval
 	slots  []*slot            // the stream rules watching this symbol
 	dirty  bool               // changed since the last commit
+
+	seen    time.Time // wall time of its last tick, or of its last rule going: an EVAL: symbol with no rule is dropped after evalIdle
+	dropped bool      // gone from the loop; its rows go at the commit
 }
 
 func newSymbol(name string) *symbol {
-	return &symbol{name: name, series: map[string]*series{}}
+	return &symbol{name: name, eval: strings.HasPrefix(name, EvalPrefix), series: map[string]*series{}}
 }
 
-// ensureSeries returns the symbol's series for interval, creating it.
+// ensureSeries returns the symbol's series for interval, creating it. An
+// EVAL: series keeps maxCandles; a live one keeps 1 until its rules size it.
 func (s *symbol) ensureSeries(interval string) *series {
 	sr := s.series[interval]
 	if sr == nil {
 		d, _ := condition.IntervalDuration(interval)
-		sr = &series{interval: interval, d: d, inds: map[string]*instance{}}
+		keep := 1
+		if s.eval {
+			keep = maxCandles
+		}
+		sr = &series{interval: interval, d: d, keep: keep, inds: map[string]*instance{}}
 		s.series[interval] = sr
 	}
 	return sr
@@ -49,6 +59,9 @@ type symbolState struct {
 	Time   int64                  `json:"time"`             // unix nanoseconds; 0 before the first tick
 	Minute int64                  `json:"minute,omitempty"` // unix nanoseconds
 	Open   map[string]savedCandle `json:"open,omitempty"`   // the candle being built, by interval
+	// NoPrice marks an EVAL: symbol dropped once: Time and Minute only keep
+	// its ticks in order, there is no price.
+	NoPrice bool `json:"no_price,omitempty"`
 }
 
 type savedCandle struct {

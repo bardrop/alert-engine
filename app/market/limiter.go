@@ -2,9 +2,15 @@ package market
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
+
+// ErrNoCredits means no credit frees up before the caller's deadline, so
+// waiting for one would only end in a timeout.
+var ErrNoCredits = errors.New("no Twelve Data credits left before the deadline")
 
 // Limiter spends Twelve Data credits within a per-minute budget (fixed windows aligned to the wall-clock minute).
 // Each budget has its own Limiter. The Limiters of one API key share a Key, so a 429 on any of them stops all.
@@ -65,6 +71,16 @@ func (k *Key) take(now time.Time) bool {
 	return true
 }
 
+// left reports whether the key has a credit left in the minute of now.
+func (k *Key) left(now time.Time) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if now.Truncate(time.Minute).After(k.minute) {
+		return true // a new minute: take starts it from 0
+	}
+	return k.limit == 0 || k.used < k.limit
+}
+
 // refund gives back a credit take spent in the minute of now.
 func (k *Key) refund(now time.Time) {
 	k.mu.Lock()
@@ -113,7 +129,8 @@ func (l *Limiter) Borrow(lenders ...*Limiter) {
 }
 
 // Take spends one credit. When the current minute is spent, it waits for the next one.
-// It returns ctx.Err() if ctx ends first.
+// It returns ctx.Err() if ctx ends first, and at once an error that wraps
+// ErrNoCredits if ctx's deadline comes before the next credit.
 func (l *Limiter) Take(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -123,6 +140,9 @@ func (l *Limiter) Take(ctx context.Context) error {
 		if ok {
 			return nil
 		}
+		if err := tooLate(ctx, wait); err != nil {
+			return err
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -131,6 +151,21 @@ func (l *Limiter) Take(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// Ready returns an error that wraps ErrNoCredits if ctx's deadline comes
+// before l's next credit, and nil otherwise. It spends nothing.
+func (l *Limiter) Ready(ctx context.Context) error {
+	return tooLate(ctx, l.next(time.Now()))
+}
+
+// tooLate returns an error that wraps ErrNoCredits if ctx's deadline comes
+// before the next credit, wait from now.
+func tooLate(ctx context.Context, wait time.Duration) error {
+	if deadline, ok := ctx.Deadline(); ok && wait > 0 && !time.Now().Add(wait).Before(deadline) {
+		return fmt.Errorf("%w: the next one frees in %s", ErrNoCredits, wait.Round(time.Second))
+	}
+	return nil
 }
 
 // Spent marks the current minute as fully spent for every Limiter of the key, so their next Take waits
@@ -165,6 +200,35 @@ func (l *Limiter) reserve() (wait time.Duration, ok bool) {
 	}
 	l.key.refund(now)
 	return next, false
+}
+
+// next returns how long until l can spend a credit, as reserve would find
+// it; 0 means now. It spends nothing.
+func (l *Limiter) next(now time.Time) time.Duration {
+	if wait := l.key.blocked(now); wait > 0 {
+		return wait
+	}
+	toNextMinute := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
+	if !l.key.left(now) {
+		return toNextMinute
+	}
+	if l.left(now) {
+		return 0
+	}
+	for _, from := range l.lenders {
+		if from.left(now) {
+			return 0
+		}
+	}
+	return toNextMinute
+}
+
+// left reports whether l has one of its own credits left this minute.
+func (l *Limiter) left(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.roll(now)
+	return l.used < l.perMinute
 }
 
 // spare spends one of l's own credits this minute, if it has one left.

@@ -414,10 +414,12 @@ func TestRequestEveryoneLeftBeforeItsCreditSpendsNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second) // before the next minute
-		defer cancel()
-		if _, err := c.TimeSeries(ctx, "AAPL", "1day", 2); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want the deadline", err)
+		// The caller leaves before the next minute. A cancel, not a deadline:
+		// a deadline before the next credit fails at once (ErrNoCredits).
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(10*time.Second, cancel)
+		if _, err := c.TimeSeries(ctx, "AAPL", "1day", 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want the cancel", err)
 		}
 		time.Sleep(2 * time.Minute)
 		if n := api.count(); n != 1 {
@@ -436,10 +438,10 @@ func TestCallerAfterAStoppedRequestStartsANewOne(t *testing.T) {
 		if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 2); err != nil { // spends this minute's credit
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		if _, err := c.TimeSeries(ctx, "AAPL", "1day", 2); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want the deadline", err)
+		ctx, cancel := context.WithCancel(t.Context()) // leaves before the next minute
+		time.AfterFunc(10*time.Second, cancel)
+		if _, err := c.TimeSeries(ctx, "AAPL", "1day", 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want the cancel", err)
 		}
 
 		got, err := c.TimeSeries(t.Context(), "AAPL", "1day", 2)
@@ -887,6 +889,30 @@ func TestClientUsage(t *testing.T) {
 		}))
 		if _, _, _, err := bad.Usage(t.Context()); err == nil || !strings.Contains(err.Error(), "apikey") {
 			t.Fatalf("Usage on an error = %v, want the API's message", err)
+		}
+	})
+}
+
+// A cached client answers at once too: a price asked for with a deadline
+// before the next credit fails with ErrNoCredits instead of waiting.
+func TestPriceFailsFastWithNoCreditBeforeItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		api := &fakeAPI{replies: []reply{{http.StatusOK, []byte(`{"price":"1.5"}`)}}}
+		c := newTestClient(t, 1, api)
+		if _, _, err := c.Price(t.Context(), "AAPL"); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if _, _, err := c.Price(ctx, "MSFT"); !errors.Is(err, ErrNoCredits) {
+			t.Fatalf("Price = %v, want ErrNoCredits", err)
+		}
+		if now := time.Now(); !now.Equal(at("2000-01-01T00:00:10Z")) {
+			t.Fatalf("Price returned at %v, want at once", now.UTC())
+		}
+		if n := api.count(); n != 1 {
+			t.Fatalf("%d requests, want 1", n)
 		}
 	})
 }

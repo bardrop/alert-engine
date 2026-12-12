@@ -37,6 +37,13 @@ const (
 	quoteCredits    = 40  // latest prices on the page
 )
 
+// keyLimit is the most the key may spend in a minute: the plan's limit, or
+// the budgets' sum if that is less. Twelve Data also counts calls from
+// outside this process on the same key, so the 10 left over are theirs.
+func keyLimit(plan int) int {
+	return min(plan, warmUpCredits+dailyCredits+backtestCredits+newsCredits+quoteCredits)
+}
+
 func serveCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "serve",
@@ -95,7 +102,7 @@ func serve(ctx context.Context, cfg config) error {
 		if err != nil {
 			log.Warn("could not read the key's credits this minute; counting from 0", "err", err)
 		} else {
-			key.Preset(minute, used, limit)
+			key.Preset(minute, used, keyLimit(limit))
 			log.Info("credits the key used this minute", "used", used, "limit", limit)
 		}
 	}

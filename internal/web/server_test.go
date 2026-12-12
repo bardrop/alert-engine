@@ -96,3 +96,23 @@ func TestBodyOnGetOrDeleteIs400(t *testing.T) {
 		}
 	}
 }
+
+// A request that works, or that the client got wrong, logs nothing at info:
+// a line per request floods the log under load. A server error still logs.
+func TestRequestLogKeepsOnlyServerErrors(t *testing.T) {
+	var logs strings.Builder
+	r := NewRouter(slog.New(slog.NewTextHandler(&logs, nil)))
+	r.GET("/ok", func(c *gin.Context) { c.Status(http.StatusOK) })
+	r.GET("/bad", func(c *gin.Context) { Error(c, http.StatusBadRequest, "bad") })
+	r.GET("/down", func(c *gin.Context) { Error(c, http.StatusBadGateway, "market data down") })
+	for _, path := range []string{"/ok", "/bad", "/down"} {
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+	}
+	log := logs.String()
+	if strings.Contains(log, "path=/ok") || strings.Contains(log, "path=/bad") {
+		t.Errorf("log = %s, want no line for a request that worked or a 4xx", log)
+	}
+	if !strings.Contains(log, "level=WARN msg=http method=GET path=/down status=502") {
+		t.Errorf("log = %s, want a warning for the 502", log)
+	}
+}

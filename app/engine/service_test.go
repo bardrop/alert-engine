@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,13 +60,73 @@ type harness struct {
 	rules  *rule.Service
 	alerts *alert.Repository
 	stop   func()
+
+	clock    *fakeClock
+	gaveBack atomic.Int32 // calls of the engine's freeOS
+	logs     *logBuffer   // what the engine logged, as JSON lines
+	tunes    []func(e *Engine)
 }
 
-func newHarness(t *testing.T) *harness {
-	h := &harness{t: t, path: filepath.Join(t.TempDir(), "engine.db"), hist: &fakeHistory{}}
+// newHarness boots an engine; tunes change it before it loads.
+func newHarness(t *testing.T, tunes ...func(e *Engine)) *harness {
+	h := &harness{t: t, path: filepath.Join(t.TempDir(), "engine.db"), hist: &fakeHistory{}, clock: &fakeClock{}, logs: &logBuffer{}, tunes: tunes}
 	h.boot()
 	t.Cleanup(h.shutdown)
 	return h
+}
+
+// fakeClock is the wall clock until a test sets it.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.t.IsZero() {
+		return time.Now()
+	}
+	return c.t
+}
+
+func (c *fakeClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+// logBuffer collects log output from any goroutine.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// probe runs in the loop, in order with the other events: tests read and
+// drive the loop's state with it.
+type probe func(e *Engine, b *batch)
+
+func (p probe) apply(e *Engine, b *batch) { p(e, b) }
+
+// inLoop runs f in the loop and returns once its batch is committed.
+func (h *harness) inLoop(f func(e *Engine, b *batch)) {
+	h.t.Helper()
+	if err := h.eng.send(context.Background(), probe(f)); err != nil {
+		h.t.Fatal(err)
+	}
+	h.sync()
 }
 
 func (h *harness) boot() {
@@ -76,7 +137,12 @@ func (h *harness) boot() {
 	}
 	h.conn = conn
 	h.feed = &fakeFeed{}
-	h.eng = New(conn, h.feed, h.hist, slog.New(slog.DiscardHandler))
+	h.eng = New(conn, h.feed, h.hist, slog.New(slog.NewJSONHandler(h.logs, nil)))
+	h.eng.now = h.clock.now
+	h.eng.freeOS = func() { h.gaveBack.Add(1) }
+	for _, tune := range h.tunes {
+		tune(h.eng)
+	}
 	h.rules = rule.NewService(rule.NewRepository(conn), h.eng)
 	h.alerts = alert.NewRepository(conn)
 	all, err := h.rules.All(context.Background())

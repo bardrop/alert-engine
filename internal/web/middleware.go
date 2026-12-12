@@ -21,12 +21,14 @@ func Recover(log *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-// RequestLog logs one line per request after it is served.
+// RequestLog logs one line per request after it is served: at debug, so
+// the log is not one line per call, but as an error for a handler error and
+// as a warning for any other 5xx.
 func RequestLog(log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()
-		level := slog.LevelInfo
+		level := slog.LevelDebug // a line per request would flood the log under load
 		attrs := []any{
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
@@ -37,8 +39,8 @@ func RequestLog(log *slog.Logger) gin.HandlerFunc {
 		case len(c.Errors) > 0:
 			level = slog.LevelError
 			attrs = append(attrs, "error", c.Errors.String())
-		case c.Request.URL.Path == "/healthz":
-			level = slog.LevelDebug
+		case c.Writer.Status() >= http.StatusInternalServerError:
+			level = slog.LevelWarn
 		}
 		log.Log(c.Request.Context(), level, "http", attrs...)
 	}

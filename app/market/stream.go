@@ -32,23 +32,31 @@ type Stream struct {
 	eventGap    time.Duration // the least time between subscribes and unsubscribes: Twelve Data takes at most 100 client events a minute
 
 	// Twelve Data can stop answering one connection while it still sends the
-	// prices of the symbols it had, so new symbols get nothing. An event it
-	// does not answer in time means a new connection.
-	replyTimeout     time.Duration // no reply to a subscribe for this long: reconnect
+	// prices of the symbols it had, so new symbols get nothing. A connection
+	// that answers neither a subscribe nor a heartbeat in time is replaced.
+	replyTimeout     time.Duration // no reply to a subscribe for this long: probe with a heartbeat; no reply to that either: reconnect
+	maxReplyWait     time.Duration // no reply to a subscribe for this long, though heartbeats are answered: reconnect
 	heartbeatTimeout time.Duration // no reply to any heartbeat for this long: reconnect
 	unansweredWait   time.Duration // the first wait before reconnecting after that; it doubles while it goes on
 
-	sweep       bool          // the first connection closes every older one of the key: see session
-	sweepSettle time.Duration // after a sweep, the refused symbols are asked again this much later
+	chunk      int           // the most symbols one subscribe or unsubscribe names
+	reaskEvery time.Duration // how often the refused symbols are asked again
+
+	sweep         bool          // the first connection closes every older one of the key: see session
+	sweepSettle   time.Duration // after a sweep, the refused symbols are asked again this much later
+	selfHealEvery time.Duration // the least time between two sweeps
+	lastSweep     time.Time     // when the last sweep began; only Run's goroutine uses it
 
 	// Each symbol Twelve Data takes holds one of the plan's stream slots; it
 	// refuses symbols past the plan's limit.
 	mu       sync.Mutex
-	symbols  map[string]bool // every symbol in use
+	symbols  map[string]int  // every symbol in use, with its arrival number: see order
+	arrivals int             // the last arrival number given
 	pending  []string        // in use, not yet asked for on this connection
 	drops    []string        // no longer in use, not yet unsubscribed on this connection
 	taken    map[string]bool // taken by Twelve Data on this connection
 	rejected map[string]bool // in use, refused by Twelve Data on this connection
+	lastTook int             // how many symbols the last subscribe-status took
 	wake     chan struct{}   // pending or drops has symbols
 }
 
@@ -74,10 +82,14 @@ func NewStream(url, apiKey string, onTick func(symbol string, price float64, min
 		heartbeat:        10 * time.Second,
 		eventGap:         time.Second,
 		replyTimeout:     5 * time.Second,
+		maxReplyWait:     time.Minute,
 		heartbeatTimeout: 30 * time.Second,
 		unansweredWait:   5 * time.Second,
+		chunk:            subscribeChunk,
+		reaskEvery:       time.Minute,
 		sweepSettle:      5 * time.Second,
-		symbols:          map[string]bool{},
+		selfHealEvery:    5 * time.Minute,
+		symbols:          map[string]int{},
 		taken:            map[string]bool{},
 		rejected:         map[string]bool{},
 		wake:             make(chan struct{}, 1),
@@ -88,15 +100,22 @@ func NewStream(url, apiKey string, onTick func(symbol string, price float64, min
 // not answering.
 const maxUnansweredWait = time.Minute
 
+// subscribeChunk is the most symbols one subscribe or unsubscribe names.
+// Twelve Data answers a small subscribe in a fraction of a second, but a big
+// one slowly or never (600 symbols: no reply within 10 s, measured).
+const subscribeChunk = 100
+
 // Subscribe adds symbols. It never blocks and is safe from any goroutine;
-// symbols already added are skipped.
+// symbols already added are skipped. Each new one gets the next arrival
+// number: symbols are asked for first come, first asked (see order).
 func (s *Stream) Subscribe(symbols ...string) {
 	s.mu.Lock()
 	for _, sym := range symbols {
-		if s.symbols[sym] {
+		if s.symbols[sym] > 0 {
 			continue
 		}
-		s.symbols[sym] = true
+		s.arrivals++
+		s.symbols[sym] = s.arrivals
 		if i := slices.Index(s.drops, sym); i >= 0 {
 			s.drops = slices.Delete(s.drops, i, i+1) // not unsubscribed yet: still held
 		} else {
@@ -114,7 +133,7 @@ func (s *Stream) Subscribe(symbols ...string) {
 func (s *Stream) Unsubscribe(symbols ...string) {
 	s.mu.Lock()
 	for _, sym := range symbols {
-		if !s.symbols[sym] {
+		if s.symbols[sym] == 0 {
 			continue
 		}
 		delete(s.symbols, sym)
@@ -133,7 +152,7 @@ func (s *Stream) Unsubscribe(symbols ...string) {
 
 // Sweep makes the first connection close every older connection of the key,
 // such as a dead one a hard kill left: see session. Call it once, before Run,
-// in a new process.
+// in a new process. Later sweeps start on their own when the key is full.
 func (s *Stream) Sweep() { s.sweep = true }
 
 // signal wakes whoever waits on c; one wake-up is enough.
@@ -213,26 +232,34 @@ type outcome struct {
 var errUnanswered = errors.New("twelve data stopped answering")
 
 // session runs one connection. A new connection subscribes every symbol in
-// use in one message (see order). After that it sends one event at a time,
-// at least eventGap apart: first an unsubscribe of the symbols no rule uses
-// any more, then a subscribe of new ones, which waits for its reply. Symbols
-// that come up meanwhile go together in the next event.
+// use (see order). It sends one event at a time, at least eventGap apart,
+// each naming at most chunk symbols: first unsubscribes of the symbols no
+// rule uses any more, then subscribes, each of which waits for its reply.
+// Symbols that come up meanwhile go together in the next event.
+//
+// Twelve Data sometimes answers a subscribe late. Past replyTimeout the
+// session sends a heartbeat as a probe: a connection that answers it is
+// alive, and the reply is waited for up to maxReplyWait. A connection that
+// does not answer it has stalled, and the session ends.
 //
 // A hard kill leaves a dead connection that Twelve Data keeps for half an
 // hour or more, holding stream slots. Twelve Data keeps at most 3 connections
-// per key and closes the oldest when a 4th opens, so with sweep the session
-// opens sweepExtras connections before its own and closes them once its own
-// is open: every older connection of the key is closed, and the symbols it
-// refuses are asked again sweepSettle later, when their slots are free.
+// per key and closes the oldest a moment after a 4th opens. So with sweep the
+// session opens sweepExtras connections before its own, and keeps them open
+// for sweepSettle: every older connection of the key is closed by then. Then
+// it closes them and asks for the refused symbols again. A refusal for a full
+// key later on ("no credits are left") starts such a sweep beside the live
+// connection, at most once every selfHealEvery: slots another connection
+// holds are freed whenever it happens, not only at start. And every
+// reaskEvery, the refused symbols are asked again, in case slots freed.
 func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err error) {
-	var extras []*websocket.Conn
+	var extras []*websocket.Conn // a sweep's connections, open until it settles
+	defer func() { closeAll(extras) }()
 	if sweep {
+		s.lastSweep = time.Now()
 		extras = s.dialExtras(ctx)
 	}
 	conn, _, err := websocket.Dial(ctx, s.url+"?apikey="+s.apiKey, nil)
-	for _, c := range extras {
-		go func() { _ = c.Close(websocket.StatusNormalClosure, "") }()
-	}
 	if err != nil {
 		return out, err
 	}
@@ -244,10 +271,29 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 	defer func() { out.received = got.Load() }()
 	subscribed := make(chan struct{}, 1) // a subscribe-status came
 	beat := make(chan struct{}, 1)       // a heartbeat reply came
+	full := make(chan struct{}, 1)       // Twelve Data refused a symbol because the key is full
 	readErr := make(chan error, 1)
-	go func() { readErr <- s.read(ctx, conn, &got, subscribed, beat) }()
+	go func() { readErr <- s.read(ctx, conn, &got, subscribed, beat, full) }()
+
+	// A sweep beside the live connection dials off the loop.
+	healCtx, stopHeal := context.WithCancel(ctx)
+	healed := make(chan []*websocket.Conn, 1)
+	var healing sync.WaitGroup
+	defer func() {
+		stopHeal()
+		healing.Wait()
+		select {
+		case conns := <-healed:
+			closeAll(conns)
+		default:
+		}
+	}()
+	dialing := false
 
 	var inFlight []string   // the subscribe waiting for its reply
+	var asked time.Time     // when it went out
+	var probed time.Time    // when the last heartbeat probe for it went out; zero: none yet
+	var trial bool          // inFlight is the first chunk the timer asks again
 	var lastEvent time.Time // when the last subscribe or unsubscribe went out
 	replyTimer := time.NewTimer(s.replyTimeout)
 	replyTimer.Stop()
@@ -260,6 +306,8 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 		settled.Stop()
 	}
 	defer settled.Stop()
+	reask := time.NewTicker(s.reaskEvery)
+	defer reask.Stop()
 	next := func() error {
 		if inFlight != nil {
 			return nil
@@ -272,13 +320,13 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 		case wait > 0:
 			gapTimer.Reset(wait)
 		case len(s.drops) > 0:
-			drop, s.drops = s.drops, nil
+			drop, s.drops = cut(s.drops, s.chunk)
 			for _, sym := range drop {
 				delete(s.taken, sym)
 			}
 			s.askAgain()
 		default:
-			add, s.pending = s.pending, nil
+			add, s.pending = cut(s.pending, s.chunk)
 		}
 		s.mu.Unlock()
 		switch {
@@ -288,13 +336,13 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 				return err
 			}
 			s.log.Info("market stream: unsubscribed", "symbols", describe(drop))
-			gapTimer.Reset(s.eventGap) // then the symbols askAgain queued
+			gapTimer.Reset(s.eventGap) // then the rest, and the symbols askAgain queued
 		case add != nil:
 			lastEvent = time.Now()
 			if err := s.send(ctx, conn, request("subscribe", add)); err != nil {
 				return err
 			}
-			inFlight = add
+			inFlight, asked, probed = add, lastEvent, time.Time{}
 			replyTimer.Reset(s.replyTimeout)
 		}
 		return nil
@@ -326,6 +374,14 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 			out.answered = true
 			inFlight = nil
 			replyTimer.Stop()
+			if trial {
+				trial = false
+				s.mu.Lock()
+				if s.lastTook > 0 { // slots are free: ask for the rest too
+					s.askAgain()
+				}
+				s.mu.Unlock()
+			}
 			if err := next(); err != nil {
 				return out, err
 			}
@@ -334,11 +390,43 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 				return out, err
 			}
 		case <-settled.C:
+			closeAll(extras)
+			extras = nil
 			s.mu.Lock()
 			s.askAgain()
 			s.mu.Unlock()
 			if err := next(); err != nil {
 				return out, err
+			}
+		case <-full:
+			if extras != nil || dialing || time.Since(s.lastSweep) < s.selfHealEvery {
+				continue
+			}
+			s.lastSweep, dialing = time.Now(), true
+			s.log.Info("market stream: the key is full; opening extra connections to close older ones of the key")
+			healing.Go(func() { healed <- s.dialExtras(healCtx) })
+		case conns := <-healed:
+			dialing = false
+			if len(conns) > 0 {
+				extras = conns
+				settled.Reset(s.sweepSettle)
+			}
+		case <-reask.C:
+			s.mu.Lock()
+			retry := inFlight == nil && len(s.pending) == 0 && len(s.rejected) > 0
+			if retry {
+				first, _ := cut(s.refusedInUse(), s.chunk)
+				for _, sym := range first {
+					delete(s.rejected, sym)
+				}
+				s.pending = append(s.pending, first...)
+			}
+			s.mu.Unlock()
+			if retry {
+				trial = true
+				if err := next(); err != nil {
+					return out, err
+				}
 			}
 		case <-s.wake:
 			if err := next(); err != nil {
@@ -351,13 +439,44 @@ func (s *Stream) session(ctx context.Context, sweep bool) (out outcome, err erro
 			if time.Since(lastBeat) >= s.heartbeatTimeout {
 				return out, fmt.Errorf("%w: no heartbeat reply for %s", errUnanswered, s.heartbeatTimeout)
 			}
-			if err := s.send(ctx, conn, map[string]string{"action": "heartbeat"}); err != nil {
+			if err := s.send(ctx, conn, heartbeatMessage); err != nil {
 				return out, err
 			}
 		case <-replyTimer.C:
-			return out, fmt.Errorf("%w: no reply to subscribe %s within %s", errUnanswered, describe(inFlight), s.replyTimeout)
+			switch {
+			case !probed.IsZero() && lastBeat.Before(probed):
+				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, and none to a heartbeat sent then",
+					errUnanswered, describe(inFlight), s.replyTimeout)
+			case time.Since(asked) >= s.maxReplyWait:
+				return out, fmt.Errorf("%w: no reply to subscribe %s within %s, though heartbeats are answered",
+					errUnanswered, describe(inFlight), s.maxReplyWait)
+			}
+			probed = time.Now()
+			if err := s.send(ctx, conn, heartbeatMessage); err != nil {
+				return out, err
+			}
+			replyTimer.Reset(min(s.replyTimeout, s.maxReplyWait-time.Since(asked)))
 		}
 	}
+}
+
+// heartbeatMessage keeps a connection talking, and probes one that is late
+// with a reply.
+var heartbeatMessage = map[string]string{"action": "heartbeat"}
+
+// closeAll closes conns normally, without waiting for Twelve Data's replies.
+func closeAll(conns []*websocket.Conn) {
+	for _, c := range conns {
+		go func() { _ = c.Close(websocket.StatusNormalClosure, "") }()
+	}
+}
+
+// cut splits the first n symbols off list.
+func cut(list []string, n int) (head, rest []string) {
+	if len(list) <= n {
+		return list, nil
+	}
+	return list[:n:n], list[n:]
 }
 
 // sweepExtras is how many connections a sweep opens besides the stream's
@@ -381,9 +500,13 @@ func (s *Stream) dialExtras(ctx context.Context) []*websocket.Conn {
 }
 
 // order lists every symbol in use for a new connection: those the last
-// connection had first, then new ones, then those it refused, each A to Z.
-// Twelve Data takes a subscribe's symbols in order up to the plan's limit, so
-// a symbol that streamed keeps its slot. Call with s.mu held.
+// connection had first, then new ones, then those it refused, each first come
+// first. Twelve Data takes a subscribe's symbols in order up to the plan's
+// limit, so a symbol that streamed keeps its slot. After a restart nothing
+// is taken yet, and the engine adds its rules oldest first, so the symbols
+// that streamed before come first again, and those a dead connection of the
+// old process still holds cost no slot (the key counts a symbol once). Call
+// with s.mu held.
 func (s *Stream) order() []string {
 	rank := func(sym string) int {
 		switch {
@@ -395,19 +518,28 @@ func (s *Stream) order() []string {
 		return 1
 	}
 	return slices.SortedFunc(maps.Keys(s.symbols), func(a, b string) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a, b))
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(s.symbols[a], s.symbols[b]))
 	})
 }
 
-// askAgain queues the refused symbols still in use, A to Z: an unsubscribe
-// frees slots. Call with s.mu held.
+// askAgain queues every refused symbol still in use, first come first: an
+// unsubscribe or a sweep frees slots. Call with s.mu held.
 func (s *Stream) askAgain() {
-	for _, sym := range slices.Sorted(maps.Keys(s.rejected)) {
-		if s.symbols[sym] {
-			s.pending = append(s.pending, sym)
+	s.pending = append(s.pending, s.refusedInUse()...)
+	clear(s.rejected)
+}
+
+// refusedInUse lists the refused symbols still in use, first come first.
+// Call with s.mu held.
+func (s *Stream) refusedInUse() []string {
+	var out []string
+	for sym := range s.rejected {
+		if s.symbols[sym] > 0 {
+			out = append(out, sym)
 		}
 	}
-	clear(s.rejected)
+	slices.SortFunc(out, func(a, b string) int { return cmp.Compare(s.symbols[a], s.symbols[b]) })
+	return out
 }
 
 // settle records what Twelve Data took and refused on this connection, and
@@ -418,6 +550,7 @@ func (s *Stream) askAgain() {
 func (s *Stream) settle(took, fails []string) (failed []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lastTook = len(took)
 	for _, sym := range took {
 		s.taken[sym] = true
 	}
@@ -426,7 +559,7 @@ func (s *Stream) settle(took, fails []string) (failed []string) {
 			continue
 		}
 		failed = append(failed, sym)
-		if s.symbols[sym] {
+		if s.symbols[sym] > 0 {
 			s.rejected[sym] = true
 		} else {
 			s.drops = slices.DeleteFunc(s.drops, func(d string) bool { return d == sym })
@@ -469,21 +602,30 @@ type message struct {
 		Symbol string `json:"symbol"`
 	} `json:"success"`
 	Fails []struct {
-		Symbol string `json:"symbol"`
+		Symbol  string `json:"symbol"`
+		Message string `json:"message"` // why; Twelve Data names a full key only
 	} `json:"fails"`
 	Messages any `json:"messages"`
 }
 
-// refused is the reason given for a symbol the feed refused. Twelve Data
-// names the symbol only, without a cause.
+// refused is the reason given for a symbol the feed refused without a cause.
 const refused = "Twelve Data's price stream refused this symbol, so its rules get no live prices; " +
-	"it is asked again when another symbol's last rule is deleted, and whenever the stream reconnects"
+	"it is asked again every minute, when another symbol's last rule is deleted, and whenever the stream reconnects"
+
+// streamFull is the reason given for a symbol refused because every stream
+// slot of the key is taken.
+const streamFull = "Twelve Data's price stream refused this symbol: the stream's symbol limit is full, " +
+	"so its rules get no live prices; it is asked again every minute, and when another symbol's last rule is deleted"
+
+// keyFull reports whether Twelve Data's reason for a refusal is a full key.
+func keyFull(message string) bool { return strings.Contains(message, "no credits are left") }
 
 // read delivers messages until a read fails or none arrives within
 // readTimeout (a silent connection is a dead one; heartbeats keep a live one
 // talking). It records what each subscribe-status took and refused, then
-// signals subscribed; it signals beat on each heartbeat reply.
-func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool, subscribed, beat chan<- struct{}) error {
+// signals subscribed, and full if a refusal was for a full key; it signals
+// beat on each heartbeat reply.
+func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Bool, subscribed, beat, full chan<- struct{}) error {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, s.readTimeout)
 		_, data, err := conn.Read(rctx)
@@ -509,21 +651,30 @@ func (s *Stream) read(ctx context.Context, conn *websocket.Conn, got *atomic.Boo
 			}
 		case "subscribe-status":
 			var took, fails []string
+			reasons := map[string]string{}
+			isFull := false
 			for _, ok := range m.Success {
 				took = append(took, ok.Symbol)
 			}
 			for _, f := range m.Fails {
 				fails = append(fails, f.Symbol)
+				if keyFull(f.Message) {
+					reasons[f.Symbol], isFull = streamFull, true
+				}
 			}
 			failed := s.settle(took, fails)
 			for _, sym := range took {
 				s.onStatus(sym, "")
 			}
 			for _, sym := range failed {
-				s.onStatus(sym, refused)
+				s.onStatus(sym, cmp.Or(reasons[sym], refused))
 			}
 			if len(m.Fails) > 0 || m.Status != "ok" {
-				s.log.Warn("market stream: subscribe failed", "status", m.Status, "fails", m.Fails, "messages", m.Messages)
+				s.log.Warn("market stream: subscribe refused symbols", "status", m.Status,
+					"refused", describe(fails), "key_full", isFull, "messages", m.Messages)
+			}
+			if isFull {
+				signal(full)
 			}
 			signal(subscribed)
 		case "heartbeat":

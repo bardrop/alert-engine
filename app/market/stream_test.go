@@ -573,6 +573,14 @@ func (c *cappedFeed) subscribe(conn int, symbols string) []string {
 		status, strings.Join(took, ","), strings.Join(refused, ","))}
 }
 
+// setLimit changes how many symbols a connection may hold, as when Twelve
+// Data drops a dead connection of the key and its slots free up.
+func (c *cappedFeed) setLimit(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.limit = n
+}
+
 func (c *cappedFeed) unsubscribe(conn int, symbols string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -595,6 +603,12 @@ func (l *statusLog) onStatus(symbol, reason string) {
 		l.latest = map[string]string{}
 	}
 	l.latest[symbol] = reason
+}
+
+func (l *statusLog) reason(symbol string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.latest[symbol]
 }
 
 func (l *statusLog) is(symbol string, taken bool) bool {
@@ -805,5 +819,341 @@ func TestStreamKeepsATakenSymbolThatALaterReplyListsInFails(t *testing.T) {
 	defer mu.Unlock()
 	if refusedA {
 		t.Fatal("A got a refused problem, want none: the connection holds it")
+	}
+}
+
+// noCredits is Twelve Data's reason for a symbol refused because the key's
+// stream slots are all taken (seen 2026-12-12).
+const noCredits = "Unfortunately, no credits are left to subscribe to any new symbols. " +
+	"Consider unsubscribing from some instruments or upgrading to an upper-tier plan at https://twelvedata.com/pricing"
+
+// fullKeyReply is Twelve Data's subscribe-status when it takes took and refuses
+// refused because the key is full.
+func fullKeyReply(took, refused []string) string {
+	var ok, fails []string
+	for _, s := range took {
+		ok = append(ok, fmt.Sprintf(`{"symbol":%q}`, s))
+	}
+	for _, s := range refused {
+		fails = append(fails, fmt.Sprintf(`{"symbol":%q,"message":%q}`, s, noCredits))
+	}
+	status := "warning"
+	if len(took) == 0 {
+		status = "error"
+	}
+	return fmt.Sprintf(`{"event":"subscribe-status","status":%q,"success":[%s],"fails":[%s]}`,
+		status, strings.Join(ok, ","), strings.Join(fails, ","))
+}
+
+func answerHeartbeats(int) []string { return []string{heartbeatOK} }
+
+// Twelve Data sometimes answers a subscribe after several seconds, even one
+// of 3 symbols. A connection that answers its heartbeats is alive: past
+// replyTimeout the stream sends a heartbeat as a probe and keeps waiting,
+// instead of reconnecting and asking for every symbol again.
+func TestStreamWaitsForASlowReplyWhileHeartbeatsAnswer(t *testing.T) {
+	var probes atomic.Int32
+	fake := &subscribeServer{
+		reply: func(_ int, symbols string) []string {
+			if symbols == "B" {
+				time.Sleep(700 * time.Millisecond)
+			}
+			return []string{subscribeOK(symbols)}
+		},
+		beat: func(conn int) []string { probes.Add(1); return answerHeartbeats(conn) },
+	}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap, s.replyTimeout = 10*time.Millisecond, 200*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B")
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	if n := len(fake.got()); n != 1 {
+		t.Fatalf("connections = %d, want 1: a slow reply on a live connection is waited for", n)
+	}
+	if probes.Load() == 0 {
+		t.Fatal("no heartbeat went out while the reply was late, want a probe")
+	}
+}
+
+// A subscribe that never gets a reply, on a connection that answers its
+// heartbeats, is given up after maxReplyWait: the stream reconnects.
+func TestStreamGivesUpOnASubscribeAfterMaxReplyWait(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string {
+			if conn == 0 && symbols == "B" {
+				return nil
+			}
+			return []string{subscribeOK(symbols)}
+		},
+		beat: answerHeartbeats,
+	}
+	srv := httptest.NewServer(fake)
+	var logs logBuffer
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.replyTimeout, s.maxReplyWait, s.unansweredWait =
+		10*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond, 50*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B")
+	waitFor(t, "a reconnect", func() bool { return len(fake.life()) >= 2 })
+	fake.mu.Lock()
+	asked := fake.events[0][1].at
+	fake.mu.Unlock()
+	if waited := fake.life()[1].opened.Sub(asked); waited < 550*time.Millisecond {
+		t.Fatalf("reconnected %v after the subscribe, want maxReplyWait (600ms) first", waited)
+	}
+	if l := logs.String(); !strings.Contains(l, "no reply to subscribe B within 600ms") {
+		t.Fatalf("log = %s\nwant a warning that the subscribe for B got no reply within 600ms", l)
+	}
+}
+
+// Twelve Data answers a small subscribe in a fraction of a second, but a big
+// one slowly or not at all. So a subscribe or an unsubscribe names at most
+// chunk symbols, most important first, and the next one goes after the reply.
+func TestStreamSendsSymbolsInChunks(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} },
+		unsub: func(int, string) []string { return nil },
+	}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.eventGap, s.chunk = 10*time.Millisecond, 2
+	s.Subscribe("A", "B", "C", "D", "E")
+	startStream(t, srv, s)
+	waitFor(t, "3 subscribes", func() bool { e := fake.sent(); return len(e) == 1 && len(e[0]) >= 3 })
+	s.Unsubscribe("A", "B", "C")
+	waitFor(t, "2 unsubscribes", func() bool { return len(fake.sent()[0]) >= 5 })
+	time.Sleep(10 * s.eventGap)
+	want := []string{"subscribe A,B", "subscribe C,D", "subscribe E", "unsubscribe A,B", "unsubscribe C"}
+	if e := fake.sent(); len(e) != 1 || !slices.Equal(e[0], want) {
+		t.Fatalf("events per connection = %q, want [%q]", e, want)
+	}
+}
+
+// A new connection asks for the symbols in the order their first rule came
+// (the engine loads rules oldest first), not A to Z. Twelve Data takes a
+// subscribe's symbols in order up to the plan's limit, so after a restart
+// the symbols that streamed before stream again, and the ones a dead
+// connection of the old process still holds cost no extra slots. Refused
+// symbols are asked again in the same order.
+func TestStreamAsksFirstComeFirst(t *testing.T) {
+	feed := &cappedFeed{limit: 1}
+	fake := &subscribeServer{reply: feed.subscribe, unsub: feed.unsubscribe}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap = 10 * time.Millisecond
+	for _, sym := range []string{"ZEC", "BTC", "ADA"} {
+		s.Subscribe(sym)
+	}
+	startStream(t, srv, s)
+	waitFor(t, "BTC and ADA refused", func() bool { return st.is("BTC", false) && st.is("ADA", false) })
+	s.Unsubscribe("ZEC")
+	waitFor(t, "BTC taken", func() bool { return st.is("BTC", true) })
+	want := []string{"subscribe ZEC,BTC,ADA", "unsubscribe ZEC", "subscribe BTC,ADA"}
+	if e := fake.sent(); len(e) != 1 || !slices.Equal(e[0], want) {
+		t.Fatalf("events per connection = %q, want [%q]", e, want)
+	}
+}
+
+// Twelve Data closes the oldest connection a moment after a 4th opens, not
+// during the dial: a sweep that closed its extras right after its own dial
+// left a dead connection open (seen 2026-12-12). So the extras stay open
+// until sweepSettle, then close normally.
+func TestStreamSweepKeepsItsExtrasOpenUntilItSettles(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} },
+		beat:  answerHeartbeats,
+	}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.sweepSettle = 500 * time.Millisecond
+	s.Sweep()
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "the stream's own subscribe", func() bool { g := fake.got(); return len(g) == 3 && len(g[2]) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	for i, l := range fake.life()[:2] {
+		if !l.closed.IsZero() {
+			t.Fatalf("sweep connection %d closed %v after the stream's own opened, want it open for sweepSettle (500ms)",
+				i, l.closed.Sub(fake.life()[2].opened))
+		}
+	}
+	waitFor(t, "the sweep connections closed", func() bool { l := fake.life(); return !l[0].closed.IsZero() && !l[1].closed.IsZero() })
+	life := fake.life()
+	for i := range 2 {
+		if life[i].code != websocket.StatusNormalClosure || life[i].closed.Sub(life[2].opened) < 450*time.Millisecond {
+			t.Fatalf("sweep connection %d closed %v after the stream's own opened, with %v; want a normal close after sweepSettle (500ms)",
+				i, life[i].closed.Sub(life[2].opened), life[i].code)
+		}
+	}
+	if !life[2].closed.IsZero() {
+		t.Fatal("the stream's own connection closed, want it open")
+	}
+}
+
+// A full key refuses new symbols with "no credits are left". If another
+// connection holds slots, like a dead one a hard kill left, Twelve Data closes
+// the oldest when a 4th opens. So a key-full refusal opens 2 extra
+// connections beside the live one, keeps them open for sweepSettle, closes
+// them, and asks the refused symbols again on the live connection.
+func TestStreamSweepsWhenTheKeyIsFull(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(_ int, symbols string) []string {
+			if symbols == "A,B" {
+				return []string{fullKeyReply([]string{"A"}, []string{"B"})}
+			}
+			return []string{subscribeOK(symbols)}
+		},
+		beat: answerHeartbeats,
+	}
+	srv := httptest.NewServer(fake)
+	var logs logBuffer
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.NewTextHandler(&logs, nil)))
+	s.eventGap, s.sweepSettle = 10*time.Millisecond, 300*time.Millisecond
+	s.Subscribe("A", "B")
+	startStream(t, srv, s)
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	life := fake.life()
+	if len(life) != 3 {
+		t.Fatalf("connections = %d, want 3: the stream's own and 2 extra", len(life))
+	}
+	for i := 1; i <= 2; i++ {
+		if life[i].code != websocket.StatusNormalClosure || life[i].closed.Sub(life[i].opened) < 250*time.Millisecond {
+			t.Fatalf("extra connection %d closed %v after it opened, with %v; want a normal close after sweepSettle (300ms)",
+				i, life[i].closed.Sub(life[i].opened), life[i].code)
+		}
+	}
+	if !life[0].closed.IsZero() {
+		t.Fatal("the stream's own connection closed, want it kept")
+	}
+	if e := fake.sent(); !slices.Equal(e[0], []string{"subscribe A,B", "subscribe B"}) {
+		t.Fatalf("events per connection = %q, want B asked again on the stream's own connection", e)
+	}
+	if l := logs.String(); !strings.Contains(l, "level=INFO") || !strings.Contains(l, "key is full") {
+		t.Fatalf("log = %s\nwant an info line that the key is full", l)
+	}
+}
+
+// A sweep runs at most once every selfHealEvery, and the one at start counts:
+// a key-full refusal soon after a sweep opens no more connections.
+func TestStreamSweepsAtMostOnceEverySelfHealEvery(t *testing.T) {
+	for _, boot := range []bool{false, true} {
+		fake := &subscribeServer{
+			reply: func(_ int, symbols string) []string {
+				if symbols == "A,B" {
+					return []string{fullKeyReply([]string{"A"}, []string{"B"})}
+				}
+				return []string{fullKeyReply(nil, strings.Split(symbols, ","))}
+			},
+			beat: answerHeartbeats,
+		}
+		srv := httptest.NewServer(fake)
+		s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+		s.eventGap, s.sweepSettle = 10*time.Millisecond, 100*time.Millisecond
+		if boot {
+			s.Sweep()
+		}
+		s.Subscribe("A", "B")
+		startStream(t, srv, s)
+		own := 0
+		if boot {
+			own = 2
+		}
+		waitFor(t, "B asked again", func() bool { e := fake.sent(); return len(e) > own && len(e[own]) >= 2 })
+		time.Sleep(500 * time.Millisecond)
+		if n := len(fake.life()); n != 3 {
+			t.Fatalf("boot sweep %v: connections = %d, want 3: one sweep, then none for selfHealEvery", boot, n)
+		}
+	}
+}
+
+// Slots can free outside the engine: Twelve Data drops a dead connection, or
+// a sweep closes one. So every reaskEvery the refused symbols are asked
+// again, one chunk first: if it takes any, the rest follow at once; if it
+// takes none, the rest wait for the next round.
+func TestStreamAsksRefusedSymbolsAgainOnATimer(t *testing.T) {
+	feed := &cappedFeed{limit: 1}
+	fake := &subscribeServer{reply: feed.subscribe}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap, s.chunk, s.reaskEvery = 10*time.Millisecond, 2, 300*time.Millisecond
+	s.Subscribe("A", "B", "C", "D")
+	startStream(t, srv, s)
+	waitFor(t, "the first re-ask", func() bool { e := fake.sent(); return len(e) > 0 && len(e[0]) >= 3 })
+	time.Sleep(100 * time.Millisecond)
+	if e := fake.sent()[0]; !slices.Equal(e, []string{"subscribe A,B", "subscribe C,D", "subscribe B,C"}) {
+		t.Fatalf("events = %q, want one chunk asked again, and no more while it takes none", e)
+	}
+	feed.setLimit(10)
+	waitFor(t, "D taken", func() bool { return st.is("D", true) })
+	want := []string{"subscribe A,B", "subscribe C,D", "subscribe B,C", "subscribe B,C", "subscribe D"}
+	if e := fake.sent()[0]; !slices.Equal(e, want) {
+		t.Fatalf("events = %q, want %q: once a chunk is taken, the rest follow", e, want)
+	}
+	fake.mu.Lock()
+	gap := fake.events[0][4].at.Sub(fake.events[0][3].at)
+	fake.mu.Unlock()
+	if gap > s.reaskEvery/2 {
+		t.Fatalf("D was asked %v after the chunk that freed slots, want right away, not on the next round", gap)
+	}
+}
+
+// Twelve Data keeps at most 3 connections per key, so sweeps never overlap:
+// while one's extra connections are open or dialing, a key-full refusal
+// opens no more, whatever selfHealEvery says.
+func TestStreamSweepsNeverOverlap(t *testing.T) {
+	fake := &subscribeServer{
+		reply: func(_ int, symbols string) []string { return []string{fullKeyReply(nil, strings.Split(symbols, ","))} },
+		beat:  answerHeartbeats,
+	}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.eventGap, s.sweepSettle, s.selfHealEvery, s.reaskEvery =
+		10*time.Millisecond, 300*time.Millisecond, time.Millisecond, 30*time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "2 sweeps", func() bool { return len(fake.life()) >= 5 })
+	life := fake.life()[1:] // the extras; connection 0 is the stream's own
+	for _, l := range life {
+		open := 0
+		for _, o := range life {
+			if !o.opened.After(l.opened) && (o.closed.IsZero() || o.closed.After(l.opened)) {
+				open++
+			}
+		}
+		if open > 2 {
+			t.Fatalf("%d extra connections open at once, want at most 2 (the stream's own makes 3)", open)
+		}
+	}
+}
+
+// The rules of a refused symbol say why it gets no prices. A full key has its
+// own reason (Twelve Data says "no credits are left"), and both reasons say
+// the symbol is asked again every minute.
+func TestStreamSaysWhenTheStreamIsFull(t *testing.T) {
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string {
+		return []string{`{"event":"subscribe-status","status":"warning","success":[{"symbol":"A"}],` +
+			`"fails":[{"symbol":"B","message":"` + noCredits + `"},{"symbol":"C"}]}`}
+	}}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.Subscribe("A", "B", "C")
+	startStream(t, srv, s)
+	waitFor(t, "B and C refused", func() bool { return st.is("B", false) && st.is("C", false) })
+	if r := st.reason("B"); !strings.Contains(r, "symbol limit is full") || !strings.Contains(r, "every minute") {
+		t.Errorf("B: reason %q, want that the stream's symbol limit is full, asked again every minute", r)
+	}
+	if r := st.reason("C"); !strings.Contains(r, "refused") || strings.Contains(r, "limit is full") || !strings.Contains(r, "every minute") {
+		t.Errorf("C: reason %q, want a refusal, asked again every minute", r)
 	}
 }

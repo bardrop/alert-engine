@@ -12,14 +12,20 @@ const CacheTTL = 10 * time.Minute
 // cacheSize is how many responses a Cache holds.
 const cacheSize = 2000
 
+// cacheBytes caps the bytes of the responses a Cache holds: an indicator
+// response can be 100 KB, so 2,000 of them would take 200 MB.
+const cacheBytes = 64 << 20
+
 // Cache holds successful responses for CacheTTL, and the requests in flight.
 // Clients that share one never pay twice for the same request: they reuse a
 // fresh response and join a request in flight. Share it only among clients of
 // one base URL: keys hold the path and query alone. It is safe for concurrent use.
 type Cache struct {
-	mu      sync.Mutex
-	entries map[string]entry   // by path and query, without the API key
-	flights map[string]*flight // requests in flight, by the same key
+	mu       sync.Mutex
+	entries  map[string]entry   // by path and query, without the API key
+	flights  map[string]*flight // requests in flight, by the same key
+	bytes    int                // the bytes of the bodies in entries
+	maxBytes int                // at most this many: cacheBytes
 }
 
 // entry is a cached response body and the time its request was sent.
@@ -43,7 +49,7 @@ type flight struct {
 
 // NewCache returns an empty Cache.
 func NewCache() *Cache {
-	return &Cache{entries: make(map[string]entry), flights: make(map[string]*flight)}
+	return &Cache{entries: make(map[string]entry), flights: make(map[string]*flight), maxBytes: cacheBytes}
 }
 
 // join returns the fresh cached response for key, if there is one. Else it
@@ -100,21 +106,45 @@ func (c *Cache) fresh(key string) (entry, bool) {
 	return e, true
 }
 
-// put caches a response. When the cache is full, it drops the expired entries,
-// or the oldest one if none has expired. The caller holds c.mu.
+// put caches a response. When the cache is full (cacheSize responses, or
+// maxBytes of bodies), it drops the expired entries, then the oldest ones
+// until e fits. A body bigger than maxBytes is not kept. The caller holds c.mu.
 func (c *Cache) put(key string, e entry) {
-	if len(c.entries) >= cacheSize {
-		var oldest string
+	c.remove(key)
+	if len(e.body) > c.maxBytes {
+		return
+	}
+	full := func() bool { return len(c.entries) >= cacheSize || c.bytes+len(e.body) > c.maxBytes }
+	if full() {
 		for k, old := range c.entries {
 			if time.Since(old.sent) >= CacheTTL {
-				delete(c.entries, k)
-			} else if oldest == "" || old.sent.Before(c.entries[oldest].sent) {
-				oldest = k
+				c.remove(k)
 			}
 		}
-		if len(c.entries) >= cacheSize {
-			delete(c.entries, oldest)
-		}
+	}
+	for full() && len(c.entries) > 0 {
+		c.remove(c.oldest())
 	}
 	c.entries[key] = e
+	c.bytes += len(e.body)
+}
+
+// remove drops the entry for key, if there is one. The caller holds c.mu.
+func (c *Cache) remove(key string) {
+	if old, ok := c.entries[key]; ok {
+		c.bytes -= len(old.body)
+		delete(c.entries, key)
+	}
+}
+
+// oldest returns the key of the entry sent first. The caller holds c.mu.
+func (c *Cache) oldest() string {
+	var key string
+	var sent time.Time
+	for k, e := range c.entries {
+		if key == "" || e.sent.Before(sent) {
+			key, sent = k, e.sent
+		}
+	}
+	return key
 }

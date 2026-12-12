@@ -4,6 +4,9 @@ primary_region = "fra"
 [env]
   PORT = "8080"
   DB_PATH = "/data/engine.db"
+  # The VM has 1 GB. Near this, the Go GC works harder instead of letting
+  # the heap grow into an out-of-memory kill.
+  GOMEMLIMIT = "700MiB"
 
 [mounts]
   source = "data"
