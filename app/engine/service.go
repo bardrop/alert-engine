@@ -49,6 +49,8 @@ type Engine struct {
 	pricesMu sync.RWMutex
 	prices   map[string]quote
 
+	problems rule.ProblemSet // what keeps rules from working, for GET /rules
+
 	// Owned by the loop goroutine (and by Load, before Run starts).
 	symbols map[string]*symbol
 	slots   map[string][]*slot // by rule ID
@@ -408,12 +410,16 @@ func (e *Engine) warmUp(symbol, interval string) {
 		candles, err := e.fetchCandles(symbol, interval)
 		switch {
 		case err == nil:
+			e.problems.Clear(symbol, historyTopic(interval))
 			_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, candles: candles})
 			return
 		case e.warmCtx.Err() != nil:
 			return
 		case market.Rejected(err), try == maxWarmTries:
 			e.log.Warn("warm-up gave up; indicators will warm from live candles", "symbol", symbol, "interval", interval, "tries", try, "err", err)
+			e.problems.Set(symbol, historyTopic(interval), fmt.Sprintf(
+				"no %s history: the warm-up gave up after %d tries (%v); its indicators are not ready until enough live candles close",
+				interval, try, err))
 			return
 		}
 		e.log.Warn("warm-up failed; trying again", "symbol", symbol, "interval", interval, "in", wait, "err", err)
