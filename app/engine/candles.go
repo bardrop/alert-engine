@@ -16,7 +16,7 @@ const maxCandles = indicator.MaxCandles
 type candle struct {
 	start time.Time
 	close float64
-	last  time.Time // the minute that set close; zero if unknown (from the API or the database)
+	last  time.Time // the time that set close, saved with the candle; zero if unknown (from the API)
 }
 
 // lastMinute is the minute that set the close. If unknown, it is the bucket's

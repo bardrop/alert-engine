@@ -45,5 +45,6 @@ CREATE TABLE IF NOT EXISTS candles (
     interval TEXT NOT NULL,
     start    INTEGER NOT NULL,
     close    REAL NOT NULL,
+    last     INTEGER NOT NULL DEFAULT 0, -- unix ns of the price that set close; 0 if unknown (from the API)
     PRIMARY KEY (symbol, interval, start)
 );

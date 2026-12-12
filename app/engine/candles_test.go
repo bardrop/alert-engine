@@ -595,3 +595,25 @@ func TestLongHistoryMatchesARestart(t *testing.T) {
 		t.Fatalf("running ema %v, after a restart %v: want the same", got, want)
 	}
 }
+
+// A late price stamped before the one that set a closed candle's close
+// changes nothing, also after a restart; one stamped after it still corrects
+// the close. The time that set each close is saved with the candle.
+func TestLateCloseRuleSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", `{"name":"c","symbols":["XYZ"],"condition":
+		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":1}},"op":"gt","right":{"value":40}}}`)
+	h.live("XYZ", 10, "15:00:57", "15:00:58")
+	h.live("XYZ", 11, "15:01:05", "15:01:06") // closes 15:00 at 10, set at 15:00:57
+	h.restart()
+	h.live("XYZ", 50, "15:00:46", "15:01:20") // stamped before 15:00:57: ignored
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts = %+v, want none: a restart must not let an older price replace the close", as)
+	}
+	h.live("XYZ", 60, "15:00:59", "15:01:30") // stamped after 15:00:57: corrects 15:00 to 60
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 1 || as[0].Values["sma(1min,time_period=1)"] != 60.0 {
+		t.Fatalf("alerts = %+v, want one with sma 60", as)
+	}
+}

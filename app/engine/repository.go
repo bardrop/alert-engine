@@ -63,19 +63,19 @@ func (r *repository) loadSymbols(ctx context.Context) (map[string]symbolState, e
 // loadCandles calls add for every saved closed candle, oldest first per
 // (symbol, interval).
 func (r *repository) loadCandles(ctx context.Context, add func(symbol, interval string, c candle)) error {
-	rows, err := r.db.QueryContext(ctx, `SELECT symbol, interval, start, close FROM candles ORDER BY symbol, interval, start`)
+	rows, err := r.db.QueryContext(ctx, `SELECT symbol, interval, start, close, last FROM candles ORDER BY symbol, interval, start`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var sym, interval string
-		var start int64
+		var start, last int64
 		var c candle
-		if err := rows.Scan(&sym, &interval, &start, &c.close); err != nil {
+		if err := rows.Scan(&sym, &interval, &start, &c.close, &last); err != nil {
 			return err
 		}
-		c.start = time.Unix(0, start).UTC()
+		c.start, c.last = time.Unix(0, start).UTC(), fromUnixNano(last)
 		add(sym, interval, c)
 	}
 	return rows.Err()
@@ -155,9 +155,9 @@ func saveCandles(ctx context.Context, tx *sql.Tx, sym string, sr *series) error 
 	}
 	for _, c := range write {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO candles (symbol, interval, start, close) VALUES (?, ?, ?, ?)
-			 ON CONFLICT (symbol, interval, start) DO UPDATE SET close = excluded.close`,
-			sym, sr.interval, c.start.UnixNano(), c.close); err != nil {
+			`INSERT INTO candles (symbol, interval, start, close, last) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (symbol, interval, start) DO UPDATE SET close = excluded.close, last = excluded.last`,
+			sym, sr.interval, c.start.UnixNano(), c.close, unixNano(c.last)); err != nil {
 			return err
 		}
 	}
