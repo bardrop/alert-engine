@@ -29,6 +29,11 @@ type Indicator interface {
 // maxPeriod is the largest period the Twelve Data API accepts.
 const maxPeriod = 800
 
+// MaxCandles is the most closed candles any indicator here needs before its
+// first value: MACD at the largest periods, whose first value is at close
+// slow+signal-1.
+const MaxCandles = 2*maxPeriod - 1
+
 // kind describes one indicator: its outputs (the first is the default),
 // its params with the Twelve Data defaults, and its constructor.
 type kind struct {

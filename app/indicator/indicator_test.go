@@ -5,6 +5,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -188,5 +190,31 @@ func checkClose(t *testing.T, what string, ind Indicator, output string, want fl
 	got, ok := ind.Value(output)
 	if !ok || math.Abs(got-want) > 1e-9*math.Max(1, math.Abs(want)) {
 		t.Fatalf("%s: got %v (ok=%v), want %v", what, got, ok, want)
+	}
+}
+
+// The engine keeps MaxCandles closed candles per series. Every indicator at
+// its largest periods must give all its outputs within that many closes, or
+// it would not be ready again after a restart.
+func TestReadyWithinMaxCandles(t *testing.T) {
+	for _, name := range Names() {
+		params := map[string]string{}
+		for key := range registry[name].defaults {
+			if strings.HasSuffix(key, "_period") {
+				params[key] = strconv.Itoa(maxPeriod)
+			}
+		}
+		ind, err := New(name, params)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for i := range MaxCandles {
+			ind.Add(100 + float64(i%7))
+		}
+		for _, out := range registry[name].outputs {
+			if _, ok := ind.Value(out); !ok {
+				t.Errorf("%s%v: %s not ready after %d closes", name, params, out, MaxCandles)
+			}
+		}
 	}
 }

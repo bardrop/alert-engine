@@ -9,8 +9,9 @@ import (
 )
 
 // maxCandles is the closed-candle history kept per (symbol, interval): it
-// bounds memory and is enough to warm up any indicator period we take.
-const maxCandles = 500
+// bounds memory, and every indicator we accept is ready within it, so it is
+// ready again right after a restart.
+const maxCandles = indicator.MaxCandles
 
 type candle struct {
 	start time.Time

@@ -394,3 +394,27 @@ func TestWarmOnlySymbolHasNoPriceAfterRestart(t *testing.T) {
 		t.Fatalf("LastPrice = %v at %v, want none: QQQ never ticked", p, at)
 	}
 }
+
+// Every indicator we accept is ready again right after a restart, so a rule
+// that was true stays true: no second alert when the indicator comes back.
+func TestLongPeriodStaysReadyAfterRestart(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", `{"name":"long","symbols":["EVAL:L"],"condition":
+		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":800}},"op":"gt","right":{"value":0}}}`)
+	minutes := func(from, n int) []Tick {
+		out := make([]Tick, n)
+		for i := range n {
+			out[i] = Tick{Symbol: "EVAL:L", Price: 1, Time: t0.Add(time.Duration(from+i) * time.Minute)}
+		}
+		return out
+	}
+	h.mustEval(minutes(0, 802)...) // 801 closed candles: sma(800) is ready
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("alerts = %d, want 1", n)
+	}
+	h.restart()
+	h.mustEval(minutes(802, 400)...)
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("alerts = %d, want 1: sma(800) must be ready again after the restart", n)
+	}
+}
