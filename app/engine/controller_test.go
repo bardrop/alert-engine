@@ -37,6 +37,8 @@ func TestEvalTicksEndpoint(t *testing.T) {
 		{`{"ticks":[{"symbol":"EVAL:A","timestamp":"2026-12-12T15:00:00Z"}]}`, "ticks[0].price: missing"},
 		{`{"ticks":[{"symbol":"EVAL:A","price":1,"timestamp":"noon"}]}`, "ticks[0].timestamp"},
 		{`{"ticks":[{"symbol":"EVAL:A","price":1}]}`, "ticks[0].timestamp: missing"},
+		{`{"ticks":[{"symbol":"EVAL:A","price":1,"price":2,"timestamp":"2026-12-12T15:00:00Z"}]}`, `ticks[0]: key "price" is listed twice; send each key once`},
+		{`{"ticks":[],"ticks":[{"symbol":"EVAL:A","price":1,"timestamp":"2026-12-12T15:00:00Z"}]}`, `body: key "ticks" is listed twice; send each key once`},
 	}
 	for _, tt := range tests {
 		code, out := post(tt.body)

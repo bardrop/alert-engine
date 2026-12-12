@@ -66,6 +66,9 @@ func decodeTicks(body io.Reader) ([]Tick, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("body is not valid JSON (%v); send %s", err, tickExample)
 	}
+	if err := web.UniqueKeys(raw); err != nil {
+		return nil, err
+	}
 	if req.Ticks == nil {
 		return nil, fmt.Errorf("ticks: missing; send %s", tickExample)
 	}

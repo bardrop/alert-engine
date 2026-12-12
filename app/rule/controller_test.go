@@ -164,3 +164,23 @@ func TestRulesRejectQueryParameters(t *testing.T) {
 		t.Fatalf("rules after the 400s = %v, want only %s", ids, id)
 	}
 }
+
+// encoding/json keeps the last of a repeated key without a word: the rule
+// would not be the one sent.
+func TestCreateRejectsRepeatedKeys(t *testing.T) {
+	h, _ := newTestAPI(t)
+	tests := []struct{ body, want string }{
+		{`{"name":"a","symbols":["AAPL"],"condition":{"all":[{"left":{"price":{}},"op":"gt","right":{"value":1}},{"left":{"price":{}},"op":"gt","op":"lt","right":{"value":2}}]}}`,
+			`condition.all[1]: key "op" is listed twice; send each key once`},
+		{`{"name":"a","symbols":["AAPL"],"name":"b","condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}}`,
+			`body: key "name" is listed twice; send each key once`},
+	}
+	for _, tt := range tests {
+		if code, out := do(t, h, "POST", "/users/u1/rules", tt.body); code != 400 || out["error"] != tt.want {
+			t.Errorf("POST %s = %d %v, want 400 %q", tt.body, code, out, tt.want)
+		}
+	}
+	if ids := listIDs(t, h, "u1"); len(ids) != 0 {
+		t.Fatalf("rules after the 400s = %v, want none", ids)
+	}
+}

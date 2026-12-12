@@ -51,6 +51,10 @@ func (c *Controller) create(ctx *gin.Context) {
 		web.Error(ctx, http.StatusRequestEntityTooLarge, "could not read the body: %v; send a smaller request", err)
 		return
 	}
+	if err := web.UniqueKeys(body); err != nil {
+		web.Error(ctx, http.StatusBadRequest, "%v", err)
+		return
+	}
 	x, err := c.svc.Create(ctx.Request.Context(), ctx.Param("user_id"), body)
 	if err != nil {
 		writeErr(ctx, err)
