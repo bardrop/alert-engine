@@ -7,21 +7,53 @@ import (
 )
 
 // Limiter spends Twelve Data credits within a per-minute budget (fixed windows aligned to the wall-clock minute).
-// One Limiter is shared by everything that calls the API, because the budget is for the whole key.
+// Each budget has its own Limiter. The Limiters of one API key share a Key, so a 429 on any of them stops all.
 type Limiter struct {
 	perMinute int
+	key       *Key
 
 	mu     sync.Mutex
 	window time.Time // start of the current minute
 	used   int       // credits spent in window
 }
 
+// Key is shared by the Limiters of one API key. A 429 means the key has no
+// credits left this minute, whatever each budget's count says, so after one
+// no Limiter of the key spends until the next minute.
+type Key struct {
+	mu    sync.Mutex
+	until time.Time // no Limiter of the key spends before this time
+}
+
+// NewKey returns a Key for a set of Limiters that spend the same API key.
+func NewKey() *Key { return &Key{} }
+
+// spent blocks the key until the minute after now.
+func (k *Key) spent(now time.Time) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if next := now.Truncate(time.Minute).Add(time.Minute); next.After(k.until) {
+		k.until = next
+	}
+}
+
+// blocked returns how long the key stays blocked after now; 0 or less if it is not.
+func (k *Key) blocked(now time.Time) time.Duration {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.until.Sub(now)
+}
+
 // NewLimiter returns a Limiter that allows perMinute credits in each wall-clock minute. perMinute must be positive.
-func NewLimiter(perMinute int) *Limiter {
+// key is shared with the other Limiters of the same API key; nil gives the Limiter a key of its own.
+func NewLimiter(perMinute int, key *Key) *Limiter {
 	if perMinute < 1 {
 		panic("market: NewLimiter: perMinute must be positive")
 	}
-	return &Limiter{perMinute: perMinute}
+	if key == nil {
+		key = NewKey()
+	}
+	return &Limiter{perMinute: perMinute, key: key}
 }
 
 // Take spends one credit. When the current minute is spent, it waits for the next one.
@@ -45,21 +77,26 @@ func (l *Limiter) Take(ctx context.Context) error {
 	}
 }
 
-// Spent marks the current minute as fully spent, so the next Take waits for the next minute.
-// Call it on a 429: the API says the minute's credits are gone, whatever our count says.
+// Spent marks the current minute as fully spent for every Limiter of the key, so their next Take waits
+// for the next minute. Call it on a 429: the API says the key's credits are gone, whatever our counts say.
 func (l *Limiter) Spent() {
+	now := time.Now()
+	l.key.spent(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.roll(time.Now())
+	l.roll(now)
 	l.used = l.perMinute
 }
 
 // reserve spends a credit if the current minute has one left.
 // Otherwise it returns how long to wait for the next minute.
 func (l *Limiter) reserve() (wait time.Duration, ok bool) {
+	now := time.Now()
+	if wait := l.key.blocked(now); wait > 0 {
+		return wait, false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now()
 	l.roll(now)
 	if l.used < l.perMinute {
 		l.used++

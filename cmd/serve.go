@@ -70,12 +70,14 @@ func serve(ctx context.Context, cfg config) error {
 	// what the daily worker fetched. Warm-ups get no cache: each (symbol,
 	// interval) warms once per process, so a cached warm-up is never read
 	// again, and at ~200 KB each they would push out answers that are.
-	cache := market.NewCache()
-	warmUps := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(warmUpCredits), nil, log)
-	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(backtestCredits), cache, log)
-	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(dailyCredits), cache, log)
-	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(newsCredits), cache, log)
-	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits), cache, log)
+	// They share one Key too: a 429 on any budget means the key is out of
+	// credits this minute, so every budget waits for the next one.
+	cache, key := market.NewCache(), market.NewKey()
+	warmUps := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(warmUpCredits, key), nil, log)
+	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(backtestCredits, key), cache, log)
+	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(dailyCredits, key), cache, log)
+	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(newsCredits, key), cache, log)
+	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits, key), cache, log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callbacks close over eng, which is set right after.

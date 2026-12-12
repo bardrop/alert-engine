@@ -788,7 +788,7 @@ func newTestClientWithCache(t *testing.T, perMinute int, h http.Handler, cache *
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	c := NewClient(srv.URL, testKey, NewLimiter(perMinute), cache, slog.New(slog.DiscardHandler))
+	c := NewClient(srv.URL, testKey, NewLimiter(perMinute, nil), cache, slog.New(slog.DiscardHandler))
 	c.http.Transport = &http.Transport{DialContext: ln.dial}
 	t.Cleanup(c.http.CloseIdleConnections)
 	return c

@@ -15,7 +15,7 @@ import (
 func TestLimiterWaitsForTheNextMinute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sleepUntil("2000-01-01T00:00:10Z")
-		l := NewLimiter(3)
+		l := NewLimiter(3, nil)
 
 		for range 3 {
 			take(t, l, "2000-01-01T00:00:10Z")
@@ -27,7 +27,7 @@ func TestLimiterWaitsForTheNextMinute(t *testing.T) {
 func TestLimiterSpent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sleepUntil("2000-01-01T00:00:10Z")
-		l := NewLimiter(3)
+		l := NewLimiter(3, nil)
 
 		take(t, l, "2000-01-01T00:00:10Z")
 		l.Spent()
@@ -39,7 +39,7 @@ func TestLimiterSpent(t *testing.T) {
 
 func TestLimiterTakeHonorsContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := NewLimiter(1)
+		l := NewLimiter(1, nil)
 		take(t, l, "2000-01-01T00:00:00Z")
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -55,7 +55,7 @@ func TestLimiterTakeHonorsContext(t *testing.T) {
 
 func TestLimiterConcurrentTakes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := NewLimiter(3)
+		l := NewLimiter(3, nil)
 		var (
 			mu        sync.Mutex
 			perMinute = map[string]int{}
@@ -90,4 +90,23 @@ func take(t *testing.T, l *Limiter, want string) {
 	if now := time.Now(); !now.Equal(at(want)) {
 		t.Fatalf("Take returned at %v, want %s", now.UTC(), want)
 	}
+}
+
+// A 429 on one budget means the whole key is out of credits this minute, so
+// every budget of the key waits for the next minute, then has its full budget.
+func TestSpentStopsEveryLimiterOfTheKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		key := NewKey()
+		a, b := NewLimiter(3, key), NewLimiter(3, key)
+		other := NewLimiter(3, nil) // another key
+
+		take(t, b, "2000-01-01T00:00:10Z")
+		a.Spent()
+		take(t, other, "2000-01-01T00:00:10Z")
+		for range 3 {
+			take(t, b, "2000-01-01T00:01:00Z")
+		}
+		take(t, a, "2000-01-01T00:01:00Z")
+	})
 }
