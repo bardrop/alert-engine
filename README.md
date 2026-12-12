@@ -2,7 +2,7 @@
 
 Traders set rules on the live market. The engine checks them on every tick (stream rules), on every closed daily candle (daily rules), or on each new press release (news rules), and stores each firing exactly once, also across `kill -9`.
 
-- **Live:** https://bardrop-alert-engine.fly.dev. The UI is at `/` and the API description at [`/openapi.json`](https://bardrop-alert-engine.fly.dev/openapi.json).
+- **Live:** https://bardrop-alert-engine.fly.dev. The UI is at `/`, the API docs (Swagger UI, with "Try it out") at [`/docs`](https://bardrop-alert-engine.fly.dev/docs), and the raw API description at [`/openapi.json`](https://bardrop-alert-engine.fly.dev/openapi.json).
 - **Design:** [docs/DESIGN.md](docs/DESIGN.md) has the decisions and the reasons behind them.
 
 ## Run it
@@ -170,7 +170,7 @@ app/news/               news worker: polls press releases, fires news rules
 app/quote/              GET /quotes: latest prices for the page
 app/symbol/             Twelve Data's symbol lists: the check at create, GET /symbols
 app/alert/              alerts store and API
-app/ui/                 the page at / and /openapi.json
+app/ui/                 the page at /, /openapi.json, and Swagger UI at /docs (Swagger UI 5.36.0 from npm, Apache-2.0, in static/swagger)
 internal/db/            SQLite open + schema
 internal/web/           gin router, middleware, JSON errors, time formats
 ```

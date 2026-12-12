@@ -219,7 +219,7 @@ As in the task README:
 - `GET /quotes?symbols=` (latest prices, for the page; each symbol without one is in `missing`, with why)
 - `GET /symbols?q=&limit=` (symbol search, for the page)
 
-Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` describes every endpoint and the rule schema, for people and AI agents. `GET /healthz` is used by Fly.
+Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` describes every endpoint and the rule schema, for people and AI agents. `GET /docs` shows it with Swagger UI 5.36.0, bundled in the binary (from npm, hash checked, Apache-2.0): the page calls only this server, never a CDN or swagger.io's validator. Its files are served gzipped and cached for good, as their path names the version. `GET /healthz` is used by Fly.
 
 Requests are strict: an unknown field, a key in another case, a key sent twice, an unknown or repeated query parameter, or a body on `GET` or `DELETE` is a `400`. *(Why: each would otherwise be ignored without a word, and the client would think it was obeyed.)*
 

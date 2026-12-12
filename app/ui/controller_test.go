@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -96,5 +99,92 @@ func TestPageLoadsNothingFromOtherOrigins(t *testing.T) {
 	body := strings.ReplaceAll(string(page), "http://www.w3.org/2000/svg", "")
 	if m := regexp.MustCompile(`(?i)(https?:)?//[a-z0-9.-]+\.[a-z]{2,}`).FindString(body); m != "" {
 		t.Errorf("index.html points at another origin: %s", m)
+	}
+}
+
+// The API docs page shows /openapi.json with Swagger UI, serves every file it
+// loads, and never sends the description to swagger.io's online validator.
+// The main page links to it.
+func TestServesSwaggerUI(t *testing.T) {
+	r := newRouter()
+	w := get(r, "/docs")
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET /docs = %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+	refs := regexp.MustCompile(`(?:src|href)="([^"]+)"`).FindAllStringSubmatch(w.Body.String(), -1)
+	if len(refs) != 3 {
+		t.Fatalf("the docs page loads %d files, want 3: the CSS, the bundle and the start script", len(refs))
+	}
+	types := map[string]string{".css": "text/css", ".js": "text/javascript"}
+	for _, ref := range refs {
+		path := ref[1]
+		res := get(r, path)
+		want := types[path[strings.LastIndex(path, "."):]]
+		if res.Code != http.StatusOK || want == "" || !strings.HasPrefix(res.Header().Get("Content-Type"), want) {
+			t.Errorf("GET %s = %d %q", path, res.Code, res.Header().Get("Content-Type"))
+		}
+	}
+	start := get(r, "/docs/start.js").Body.String()
+	for _, s := range []string{`url: '/openapi.json'`, `validatorUrl: null`} {
+		if !strings.Contains(start, s) {
+			t.Errorf("start.js lacks %s", s)
+		}
+	}
+	if !strings.Contains(get(r, "/").Body.String(), `href="/docs"`) {
+		t.Error("the main page does not link to /docs")
+	}
+}
+
+// Swagger UI's files are big and fixed for a build: they go gzipped to
+// browsers that take it, and are cached for a year, as their path names the
+// version.
+func TestSwaggerFilesAreGzippedAndCached(t *testing.T) {
+	r := newRouter()
+	path := "/docs/" + swaggerUIVersion + "/swagger-ui-bundle.js"
+	plain := get(r, path)
+	if plain.Code != http.StatusOK || plain.Header().Get("Content-Encoding") != "" || !bytes.Equal(plain.Body.Bytes(), swaggerBundle) {
+		t.Fatalf("GET %s, no gzip asked = %d, encoding %q", path, plain.Code, plain.Header().Get("Content-Encoding"))
+	}
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	zipped := httptest.NewRecorder()
+	r.ServeHTTP(zipped, req)
+	if zipped.Header().Get("Content-Encoding") != "gzip" || zipped.Body.Len() >= len(swaggerBundle)/2 {
+		t.Fatalf("GET %s with gzip: encoding %q, %d bytes for %d", path, zipped.Header().Get("Content-Encoding"), zipped.Body.Len(), len(swaggerBundle))
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(zipped.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := io.ReadAll(zr); err != nil || !bytes.Equal(body, swaggerBundle) {
+		t.Errorf("the gzipped body is not the bundle (%v)", err)
+	}
+	for _, res := range []*httptest.ResponseRecorder{plain, zipped} {
+		if cc := res.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+			t.Errorf("Cache-Control %q", cc)
+		}
+		if v := res.Header().Get("Vary"); v != "Accept-Encoding" {
+			t.Errorf("Vary %q, want Accept-Encoding: caches must keep both forms apart", v)
+		}
+	}
+}
+
+func TestTakesGzip(t *testing.T) {
+	tests := []struct {
+		accept string
+		want   bool
+	}{
+		{"gzip", true},
+		{"gzip, deflate, br", true},
+		{"deflate, GZIP;q=0.5", true},
+		{"br", false},
+		{"", false},
+		{"gzip;q=0", false},
+		{"gzip; q=0.000", false},
+	}
+	for _, tt := range tests {
+		if got := takesGzip(tt.accept); got != tt.want {
+			t.Errorf("takesGzip(%q) = %v, want %v", tt.accept, got, tt.want)
+		}
 	}
 }
