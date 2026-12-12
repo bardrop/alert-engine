@@ -1,6 +1,6 @@
 # Alert engine
 
-Traders set rules on the live market. The engine checks them on every tick (stream rules) or on every closed daily candle (daily rules), and stores each firing exactly once, also across `kill -9`.
+Traders set rules on the live market. The engine checks them on every tick (stream rules), on every closed daily candle (daily rules), or on each new press release (news rules), and stores each firing exactly once, also across `kill -9`.
 
 - **Live:** https://bardrop-alert-engine.fly.dev. The UI is at `/` and the API description at [`/openapi.json`](https://bardrop-alert-engine.fly.dev/openapi.json).
 - **Design:** [docs/DESIGN.md](docs/DESIGN.md) has the decisions and the reasons behind them.
@@ -19,7 +19,7 @@ go run . serve                  # or `make run`, which reads .env
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP port |
 | `DB_PATH` | `data/engine.db` | SQLite file (WAL) |
-| `TWELVEDATA_API_KEY` | none | without it: no live feed and no daily data; `/eval/ticks` still works |
+| `TWELVEDATA_API_KEY` | none | without it: no live feed, no daily or news data; `/eval/ticks` still works |
 | `EVAL_TOKEN` | none | without it: `/eval/ticks` refuses every request |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
@@ -42,8 +42,8 @@ fly deploy    # one machine, a volume at /data, restart policy "always"
 | 5 Stream at scale | done | A tick touches only its own symbol's rules. Numbers below. |
 | 6 Fundamentals | done | `{"field": "<endpoint>.<path>"}` over 22 endpoints; a missing path makes the comparison false. |
 | 7 Daily under load | done | A worker fetches each symbol once for all its rules, and again only when a new daily candle may have closed. Its own credit budget. |
-| 8 News and earnings | see below | Earnings through `field` work (`earnings.earnings.0.surprise_prc`). |
-| 9 UI | done | `/`: guided rule builder with a JSON tab, active rules with backtest and delete, alerts feed every 2 s. |
+| 8 News and earnings | done | `{"news": {}}` fires once for each new press release of the rule's symbols (below). Earnings through `field` (`earnings.earnings.0.surprise_prc`). |
+| 9 UI | done | `/`: your alerts with live prices, the fired log, a create panel with a guided builder and a JSON tab, opt-in desktop notifications. |
 
 Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart 3/3, daily 13/13, fundamentals 3/3.
 
@@ -54,26 +54,28 @@ Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart
 - **Index by symbol.** The engine keeps `symbol → its candles, indicators and rule slots`. A tick does one map lookup, updates that symbol's candles, and steps only that symbol's rules. Its cost does not depend on how many rules other symbols have.
 - **Shared indicators.** One indicator instance per (symbol, interval, name, params) serves every rule that reads it.
 - **Batches.** The loop takes one event, drains up to 1,000 more that are waiting, applies them in order, and commits once. Quiet: one tick per commit, low latency. Busy: one commit per thousand ticks.
-- **Daily rules** are not on the tick path. The daily worker groups them by symbol.
+- **Daily and news rules** are not on the tick path. The daily worker and the news worker each group their rules by symbol.
 
 ## How duplicate alerts are prevented
 
 - **Fire on the change.** Each (rule, symbol) keeps its state: the last result, the previous values a cross compares against, and a fire count. A rule fires when its condition goes from false to true.
-- **Fixed IDs.** `alert_id` is `<rule_id>:<symbol>:<fire_count>` on the stream and `<rule_id>:<symbol>:<candle date>` for daily rules. It is the table's primary key, so a firing cannot be stored twice.
+- **Fixed IDs.** `alert_id` is `<rule_id>:<symbol>:<fire_count>` on the stream, `<rule_id>:<symbol>:<candle date>` for daily rules and `<rule_id>:<symbol>:news:<release id>` for news rules. It is the table's primary key, so a firing cannot be stored twice.
 - **One transaction.** Alerts are written in the same SQLite transaction as the state that produced them (WAL, `synchronous=FULL`). After a crash, either both are on disk or neither is.
 - **Fail-stop.** If a commit fails, the process exits and restarts from the last commit, so memory never runs ahead of disk.
 - **Acknowledge after commit.** `/eval/ticks` replies only after its ticks and alerts are stored. A request is all or nothing.
-- **Deleted rules stay silent.** The stream loop removes a rule in order with ticks. The daily worker checks inside its transaction that the rule still exists.
+- **Deleted rules stay silent.** The stream loop removes a rule in order with ticks. The daily and news workers check inside their transaction that the rule still exists.
 
 ## How credits are spent
 
-The plan gives 610 credits a minute. Three users share them, each with its own limiter of **200 a minute**, so none can starve another, and 10 stay spare:
+The plan gives 610 credits a minute. Each user of the API has its own limiter, so none can starve another, and 10 stay spare. The budgets are named constants at the top of `cmd/serve.go`:
 
-| Budget | Spends on |
-| --- | --- |
-| Stream warm-ups | One `/time_series` call (500 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
-| Daily worker | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 65 min), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
-| Backtests | `symbols × (1 + indicators + endpoints)` per request, at most 100 (else `400` with the count). Responses are cached for 10 minutes. |
+| Budget | A minute | Spends on |
+| --- | --- | --- |
+| Stream warm-ups | 140 | One `/time_series` call (500 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
+| Daily worker | 140 | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 65 min), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
+| News worker | 140 | One `/press_releases` call per symbol about once a minute, shared by all news rules on it (more pages only when a page is full). With more than 140 symbols the interval grows: 1,000 symbols are asked about every 7 minutes. |
+| Backtests | 140 | `symbols × (1 + indicators + endpoints)` per request, at most 100 (else `400` with the count). Responses are cached for 10 minutes. |
+| Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. |
 
 On `429` the client marks the minute as spent and waits for the next minute before it retries (at most twice). It never retries right away.
 
@@ -94,7 +96,17 @@ Memory is bounded by design: at most 500 closed candles per (symbol, interval), 
 
 ## Level 8: news
 
-Pending.
+A rule whose condition is `{"news": {}}` fires once for each new press release of its symbols.
+
+- **Polling, because there is no push.** The Twelve Data WebSocket sends only `price` and `status` events, there are no webhooks, and `/last_change` does not cover press releases. So the news worker asks `/press_releases`.
+- **One request per symbol.** About once a minute, one request per symbol serves every news rule on it.
+- **What is new.** A release counts for a rule if it came out after the rule was made and the rule has not seen its `id`. A poll asks for releases since the oldest rule on the symbol was made, a day back at most, so a release that shows up late in the API, or while the engine was down, still fires.
+- **Exactly once.** Each (rule, symbol) stores the release ids it has seen in the same transaction as its alerts. Ids older than the look-back are dropped, because a poll can no longer return them.
+- **The alert** has `triggered_at` = the release time and `values` = `{"title": ..., "release_id": ...}`.
+- **Pages.** The API sends at most 10 releases a page, newest first. A poll reads pages until a short one, 5 at most.
+- **Refused symbols.** A symbol the API refuses (unknown, or not in the plan) waits 30 minutes before the next try; other errors are retried on the next poll.
+- **Translations.** The API lists each language version of a release as its own item, with its own id and time, so each fires once.
+- **No backtest.** Backtesting a news rule answers `400` with the reason.
 
 ## Choices worth knowing
 
@@ -110,15 +122,17 @@ Pending.
 main.go                 calls cmd.Execute; no logic
 cmd/                    cobra run modes: serve, loadtest
 app/condition/          rule language: parse, operand and operator registries, Step
-app/rule/               rules CRUD; tells listeners (engine, daily worker) about changes
+app/rule/               rules CRUD and their stored state; tells listeners (engine, daily and news workers) about changes
 app/engine/             stream: single-writer loop, candles, indicators, state, /eval/ticks
 app/indicator/          incremental indicators (one file each)
 app/market/             Twelve Data: REST client, credit limiter, WebSocket stream
 app/daily/              backtest service, live daily worker
+app/news/               news worker: polls press releases, fires news rules
+app/quote/              GET /quotes: latest prices for the page
 app/alert/              alerts store and API
 app/ui/                 the page at / and /openapi.json
 internal/db/            SQLite open + schema
 internal/web/           gin router, middleware, JSON errors, time formats
 ```
 
-**Adding things.** A new operand is one file in `app/condition` plus one line in its registry. A new operator is one line in the operator table. A new stream indicator is one file in `app/indicator` plus one registry line. A new data source emits ticks into the engine (`engine.Live`) or implements `daily.Source`.
+**Adding things.** A new operand is one file in `app/condition` plus one line in its registry. A new operator is one line in the operator table. A new stream indicator is one file in `app/indicator` plus one registry line. A new data source emits ticks into the engine (`engine.Live`), or implements `daily.Source` or `news.Source`.

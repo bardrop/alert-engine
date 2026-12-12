@@ -3,7 +3,7 @@
  "info": {
   "title": "Alert engine",
   "version": "1.0.0",
-  "description": "Users set rules on market data (Twelve Data); the engine notifies each user exactly once per firing.\n\nA rule fires when its condition becomes true, and fires again only after it has been false. Every firing is stored once, with the state that produced it, also across restarts.\n\n- **stream** rules (price, intraday indicators) are checked on every tick of their symbols.\n- **daily** rules (indicators on `1day`, fundamentals `field`s) are checked on each closed daily candle. A new daily rule fires at once if its condition holds on the last closed candle.\n\nEvery error is `{\"error\": \"...\"}`, and its text says what to fix. Times are RFC 3339 in UTC, e.g. `2026-12-12T15:00:00.480Z`."
+  "description": "Users set rules on market data (Twelve Data); the engine notifies each user exactly once per firing.\n\nA rule fires when its condition becomes true, and fires again only after it has been false. Every firing is stored once, with the state that produced it, also across restarts.\n\n- **stream** rules (price, intraday indicators) are checked on every tick of their symbols.\n- **daily** rules (indicators on `1day`, fundamentals `field`s) are checked on each closed daily candle. A new daily rule fires at once if its condition holds on the last closed candle.\n- **news** rules (`{\"news\": {}}`) fire once for each press release of their symbols that comes out after the rule was made. Twelve Data has no push for press releases, so the engine asks for them about once a minute per symbol.\n\nEvery error is `{\"error\": \"...\"}`, and its text says what to fix. Times are RFC 3339 in UTC, e.g. `2026-12-12T15:00:00.480Z`."
  },
  "servers": [
   {
@@ -267,7 +267,7 @@
       }
      },
      "400": {
-      "description": "The rule cannot be backtested (intraday indicator, too many API credits) or the market data API rejected it",
+      "description": "The rule cannot be backtested (a news rule, an intraday indicator, too many API credits) or the market data API rejected it",
       "content": {
        "application/json": {
         "schema": {
@@ -372,6 +372,67 @@
      },
      "503": {
       "description": "The engine is stopping; retry",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/quotes": {
+   "get": {
+    "operationId": "quotes",
+    "summary": "The latest price of up to 20 symbols",
+    "description": "A live tick younger than 10 minutes is used as is. Otherwise the price comes from the market data API, cached for 10 minutes; a symbol it does not know is not asked for again for 10 minutes. The answer never takes more than about 3 seconds. Symbols with no known price are left out.",
+    "parameters": [
+     {
+      "name": "symbols",
+      "in": "query",
+      "required": true,
+      "description": "Comma-separated, 1 to 20 symbols.",
+      "schema": {
+       "type": "string"
+      },
+      "example": "AAPL,EUR/USD"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The prices found, in the order asked",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "quotes"
+         ],
+         "properties": {
+          "quotes": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Quote"
+           }
+          }
+         }
+        },
+        "example": {
+         "quotes": [
+          {
+           "symbol": "AAPL",
+           "price": 338.45001,
+           "as_of": "2026-12-12T11:04:14.992Z"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`symbols` is missing, lists more than 20 symbols, or holds something that is not a symbol",
       "content": {
        "application/json": {
         "schema": {
@@ -512,9 +573,10 @@
      "kind": {
       "enum": [
        "stream",
-       "daily"
+       "daily",
+       "news"
       ],
-      "description": "stream: checked on every tick; daily: checked on each closed daily candle. Set from the operands."
+      "description": "stream: checked on every tick; daily: checked on each closed daily candle; news: fires on each new press release. Set from the condition."
      },
      "created_at": {
       "type": "string",
@@ -523,7 +585,7 @@
     }
    },
    "Condition": {
-    "description": "`all` (AND), `any` (OR), or a comparison, nested to any depth. A rule cannot mix intraday indicators with daily data (1day indicators, fields); price works in both.",
+    "description": "`all` (AND), `any` (OR), or a comparison, nested to any depth; or `{\"news\": {}}` as the whole condition. A rule cannot mix intraday indicators with daily data (1day indicators, fields); price works in both.",
     "oneOf": [
      {
       "title": "all",
@@ -561,6 +623,21 @@
      },
      {
       "$ref": "#/components/schemas/Comparison"
+     },
+     {
+      "title": "news",
+      "type": "object",
+      "required": [
+       "news"
+      ],
+      "additionalProperties": false,
+      "properties": {
+       "news": {
+        "type": "object",
+        "maxProperties": 0
+       }
+      },
+      "description": "Fires once for each press release of the rule's symbols released after the rule was made. Only as the whole condition; it takes no options. Each language version of a release is its own release."
      }
     ]
    },
@@ -729,7 +806,7 @@
     "properties": {
      "alert_id": {
       "type": "string",
-      "description": "Fixed per firing: `<rule_id>:<symbol>:<n>` on the stream, `<rule_id>:<symbol>:<YYYY-MM-DD>` for daily rules."
+      "description": "Fixed per firing: `<rule_id>:<symbol>:<n>` on the stream, `<rule_id>:<symbol>:<YYYY-MM-DD>` for daily rules, `<rule_id>:<symbol>:news:<release_id>` for news rules."
      },
      "rule_id": {
       "type": "string"
@@ -740,7 +817,7 @@
      "triggered_at": {
       "type": "string",
       "format": "date-time",
-      "description": "The tick's time, or the daily candle's date at 00:00 UTC."
+      "description": "The tick's time, the daily candle's date at 00:00 UTC, or the press release's time."
      },
      "detected_at": {
       "type": "string",
@@ -750,9 +827,43 @@
      "values": {
       "type": "object",
       "additionalProperties": {
-       "type": "number"
+       "type": [
+        "number",
+        "string"
+       ]
       },
-      "description": "The operand values at the firing, by label."
+      "description": "The operand values at the firing, by label. For news rules: the release's `title` and `release_id`.",
+      "examples": [
+       {
+        "price": 1.0851,
+        "rsi(5min,time_period=14)": 38.2
+       },
+       {
+        "title": "Microsoft announces quarterly dividend",
+        "release_id": "20261202NY10969"
+       }
+      ]
+     }
+    }
+   },
+   "Quote": {
+    "type": "object",
+    "required": [
+     "symbol",
+     "price",
+     "as_of"
+    ],
+    "properties": {
+     "symbol": {
+      "type": "string"
+     },
+     "price": {
+      "type": "number"
+     },
+     "as_of": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the price was seen: the live tick's time, or when the market data API was asked."
      }
     }
    },

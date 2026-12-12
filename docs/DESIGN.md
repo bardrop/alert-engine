@@ -149,7 +149,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
 
 ## 11. Daily path (levels 1, 6, 7, 8)
 
-- **REST client.** Every call goes through a credit limiter per wall-clock minute. Stream warm-ups, the daily worker and backtests each get their own 200 a minute (610 in all, 10 spare), so none can starve another. On `429`, the client waits for the next minute and does not retry right away.
+- **REST client.** Every call goes through a credit limiter per wall-clock minute. Each user of the API has its own: stream warm-ups, the daily worker, backtests and the news worker 140 a minute each, prices for the page 40 (600 of 610, 10 spare), so none can starve another. The budgets are named constants in `cmd/serve.go`. On `429`, the client waits for the next minute and does not retry right away.
 - **Backtest** (`GET .../backtest?days=N`):
   - Fetch the daily `time_series` (closed candles only: today's open candle is dropped). Fetch each daily indicator from its API endpoint with the same params, and each `field` endpoint once.
   - Evaluate day by day in date order. The day before the window only sets the starting state and emits nothing.
@@ -160,6 +160,14 @@ Restored state means an always-true rule stays `last = true` and does not fire a
   - **No full-window replay for live alerts.** A `field` is today's value, so a replay would apply it to past days and could add or drop firings.
   - **Backtest stays a pure replay,** because the README says a `field` is the same for every day of its window.
 - **Credits.** The worker fetches each symbol once for all its daily rules (time series, each distinct indicator, each fundamentals endpoint) and holds it. It fetches again only when a new daily candle may have closed (the next exchange midnight plus 65 minutes), when the data is a day old, or when a new rule reads something it does not hold. Backtests cost `symbols × (1 + indicators + endpoints)`, at most 100 per request, and responses are cached for 10 minutes.
+
+## 11b. News path (level 8)
+
+- **No push exists** for press releases (the WebSocket has only `price` and `status` events, no webhooks, and `/last_change` does not cover them), so the news worker polls `/press_releases`.
+- **Rule:** `{"news": {}}` as the whole condition; it takes no options. It fires once for each release of its symbols that came out after the rule was made. *(Our call.)*
+- **One poll per symbol** about once a minute serves every news rule on it. It asks for releases since the oldest rule on the symbol was made, a day back at most, with `timezone=UTC`, 10 a page, until a short page (5 pages at most). A release that shows up late in the API, or during downtime, still fires.
+- **Exactly once:** each (rule, symbol) stores the release ids it has seen in `rule_state`, in the same transaction as the alerts; `alert_id` is `<rule_id>:<symbol>:news:<release id>`. Ids older than the look-back are dropped, and older releases are ignored, so dropping them cannot bring one back.
+- Each language version of a release is its own item in the API (own id and time), so each fires once. A symbol the API refuses waits 30 minutes.
 
 ## 12. Storage (SQLite, WAL, pure-Go driver `modernc.org/sqlite`)
 
@@ -178,6 +186,7 @@ As in the task README:
 - `GET /users/{id}/alerts?since=` (by `detected_at`, oldest first)
 - `GET .../backtest?days=`
 - `POST /eval/ticks` (Bearer token)
+- `GET /quotes?symbols=` (latest prices, for the page)
 
 Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` describes every endpoint and the rule schema, for people and AI agents. `GET /healthz` is used by Fly.
 
@@ -195,6 +204,8 @@ app/indicator/               sma, ema, rsi, macd, bbands, roc (pure, incremental
 app/engine/                  service (loop, index, candles, firing), repository (state, alerts), controller (/eval/ticks)
 app/market/                  Twelve Data: REST client + credit limiter, WebSocket worker
 app/daily/                   service (backtest, live daily evaluation), worker
+app/news/                    news worker (polls press releases)
+app/quote/                   GET /quotes: latest prices for the page
 internal/db, internal/web    SQLite open + migrations; gin setup + middleware + JSON errors
 web/                         UI (level 9), embedded
 ```
