@@ -14,15 +14,27 @@ type Repository struct{ db *sql.DB }
 // NewRepository returns a Repository over db.
 func NewRepository(db *sql.DB) *Repository { return &Repository{db: db} }
 
+const insertAlert = `INSERT INTO alerts (alert_id, user_id, rule_id, symbol, triggered_at, detected_at, "values") VALUES (?, ?, ?, ?, ?, ?, ?)`
+
 // Insert adds alerts inside the caller's transaction, so they commit together
 // with the rule state that produced them. An alert whose ID already exists is
 // an error: it would mean the state and the alerts went out of step.
 func (r *Repository) Insert(ctx context.Context, tx *sql.Tx, alerts []Alert) error {
+	return insert(ctx, tx, insertAlert, alerts)
+}
+
+// InsertNew is Insert that skips an alert whose ID is already stored, and
+// keeps the stored one. The daily and news workers use it: their IDs come
+// from the data (a candle date, a release ID), which can show up again.
+func (r *Repository) InsertNew(ctx context.Context, tx *sql.Tx, alerts []Alert) error {
+	return insert(ctx, tx, insertAlert+` ON CONFLICT (alert_id) DO NOTHING`, alerts)
+}
+
+func insert(ctx context.Context, tx *sql.Tx, query string, alerts []Alert) error {
 	if len(alerts) == 0 {
 		return nil
 	}
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO alerts (alert_id, user_id, rule_id, symbol, triggered_at, detected_at, "values") VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
 		return err
 	}

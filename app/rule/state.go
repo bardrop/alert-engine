@@ -55,7 +55,8 @@ type StateUpdate struct {
 
 // Save stores one symbol's updates in one transaction, each pair's alerts
 // with the state that produced them. A rule deleted since it was evaluated is
-// skipped, so it cannot fire after its deletion.
+// skipped, so it cannot fire after its deletion. An alert already stored is
+// skipped too, so it cannot block the state.
 func (s *StateStore) Save(ctx context.Context, symbol string, updates []StateUpdate) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -79,7 +80,7 @@ func (s *StateStore) Save(ctx context.Context, symbol string, updates []StateUpd
 			ON CONFLICT (rule_id, symbol) DO UPDATE SET state = excluded.state`, u.RuleID, symbol, string(state)); err != nil {
 			return err
 		}
-		if err := s.alerts.Insert(ctx, tx, u.Alerts); err != nil {
+		if err := s.alerts.InsertNew(ctx, tx, u.Alerts); err != nil {
 			return err
 		}
 	}
