@@ -61,12 +61,11 @@ func (c *Controller) backtest(ctx *gin.Context) {
 	}
 	hits, err := c.svc.Backtest(ctx.Request.Context(), r, days)
 	var verr *ValidationError
-	var apiErr *market.APIError
 	switch {
 	case errors.As(err, &verr):
 		web.Error(ctx, http.StatusBadRequest, "%s", verr.Reason)
 		return
-	case errors.As(err, &apiErr) && (apiErr.Code == http.StatusBadRequest || apiErr.Code == http.StatusNotFound):
+	case market.Rejected(err):
 		web.Error(ctx, http.StatusBadRequest, "market data: %v; check the rule's symbols and indicator parameters", err)
 		return
 	case err != nil:

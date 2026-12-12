@@ -9,11 +9,11 @@ import (
 	"strconv"
 	"strings"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/engine"
 	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
+	"golang.org/x/sync/errgroup"
 )
 
 // Source is the market data the daily path reads: *market.Client in the
@@ -57,6 +57,13 @@ func NewService(src Source) *Service { return &Service{src: src} }
 func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, error) {
 	if r.Kind == condition.News {
 		return nil, &ValidationError{"a news rule fires on press releases, not on daily candles, so it has no backtest; backtest a rule on price, indicators or fields"}
+	}
+	for _, symbol := range r.Symbols {
+		if strings.HasPrefix(symbol, engine.EvalPrefix) {
+			return nil, &ValidationError{fmt.Sprintf(
+				"%s has no price history: %s symbols get ticks only from POST /eval/ticks; backtest a rule on real symbols",
+				symbol, engine.EvalPrefix)}
+		}
 	}
 	for _, spec := range r.Parsed.Indicators {
 		if spec.Interval != condition.DailyInterval {

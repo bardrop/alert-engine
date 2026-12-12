@@ -137,6 +137,18 @@ func TestBacktestRejectsIntraday(t *testing.T) {
 	}
 }
 
+// EVAL: symbols have no price history: their ticks come only from
+// POST /eval/ticks. A backtest on one says so instead of asking the API.
+func TestBacktestRejectsEvalSymbols(t *testing.T) {
+	svc := NewService(loadFixture(t))
+	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL","EVAL:A"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":0}}}`))
+	_, err := svc.Backtest(context.Background(), r, 30)
+	var verr *ValidationError
+	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "EVAL:A") {
+		t.Fatalf("err = %v, want a ValidationError naming EVAL:A", err)
+	}
+}
+
 func TestBacktestRejectsNews(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"news":{}}}`))

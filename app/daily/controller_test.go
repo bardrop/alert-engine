@@ -9,35 +9,44 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
 	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
 )
 
-func TestBacktestEndpoint(t *testing.T) {
+// backtestAPI serves the backtest endpoint over src. create stores a rule
+// for user u1 and returns its ID; get calls a path.
+func backtestAPI(t *testing.T, src Source) (create func(body string) string, get func(path string) (int, map[string]any)) {
+	t.Helper()
 	conn, err := db.Open(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = conn.Close() }()
+	t.Cleanup(func() { _ = conn.Close() })
 	rules := rule.NewService(rule.NewRepository(conn))
 	r := web.NewRouter(slog.New(slog.DiscardHandler))
-	NewController(rules, NewService(loadFixture(t))).Register(&r.RouterGroup)
+	NewController(rules, NewService(src)).Register(&r.RouterGroup)
 
-	create := func(body string) string {
+	create = func(body string) string {
 		x, err := rules.Create(context.Background(), "u1", []byte(body))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return x.ID
 	}
-	get := func(path string) (int, map[string]any) {
+	get = func(path string) (int, map[string]any) {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		var out map[string]any
 		_ = json.Unmarshal(w.Body.Bytes(), &out)
 		return w.Code, out
 	}
+	return create, get
+}
+
+func TestBacktestEndpoint(t *testing.T) {
+	create, get := backtestAPI(t, loadFixture(t))
 
 	d01 := create(`{"name":"D01","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`)
 	code, out := get("/users/u1/rules/" + d01 + "/backtest?days=30")
@@ -68,5 +77,16 @@ func TestBacktestEndpoint(t *testing.T) {
 	unknown := create(`{"name":"u","symbols":["NOPE"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}}`)
 	if code, out := get("/users/u1/rules/" + unknown + "/backtest"); code != 400 || !strings.Contains(out["error"].(string), "NOPE") {
 		t.Fatalf("unknown symbol = %d %v, want 400 naming the symbol", code, out)
+	}
+}
+
+// The API refusing a request (a 4xx but 429, such as a symbol not in the
+// plan) is about the rule, so it is a 400 with the reason, not a 502.
+func TestBacktestRefusalIs400(t *testing.T) {
+	plan := &market.APIError{Code: 403, Message: "vibes is not available with your plan"}
+	create, get := backtestAPI(t, &failingSource{Source: loadFixture(t), name: "vibes", err: plan})
+	refused := create(`{"name":"v","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"vibes","interval":"1day"}},"op":"gt","right":{"value":0}}}`)
+	if code, out := get("/users/u1/rules/" + refused + "/backtest"); code != 400 || !strings.Contains(out["error"].(string), "not available") {
+		t.Fatalf("refused = %d %v, want 400 with the API's reason", code, out)
 	}
 }
