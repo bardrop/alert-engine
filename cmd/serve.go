@@ -105,6 +105,7 @@ func serve(ctx context.Context, cfg config) error {
 	daily.NewController(rules, daily.NewService(backtests)).Register(&router.RouterGroup)
 	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
 	quote.NewController(quote.NewService(eng, prices)).Register(&router.RouterGroup)
+	symbol.NewController(symbols).Register(&router.RouterGroup)
 	engine.NewController(eng).Register(router.Group("/eval")) // public, as the graders call it
 	ui.NewController().Register(&router.RouterGroup)
 	srv := &http.Server{

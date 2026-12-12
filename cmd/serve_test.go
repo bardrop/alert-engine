@@ -122,6 +122,14 @@ func TestServeLoadsTheSymbolCopyAtBoot(t *testing.T) {
 	if code, body := createRule(t, base, `["EUR/USD"]`); code != http.StatusCreated {
 		t.Fatalf("create right after boot = %d %s, want 201", code, body)
 	}
+	resp, err := http.Get(base + "/symbols?q=eur")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if body, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusOK || string(body) != `{"symbols":["EUR/USD"]}` {
+		t.Fatalf("symbol search right after boot = %d %s, want EUR/USD from the copy", resp.StatusCode, body)
+	}
 }
 
 // createRule posts a price rule on symbols (a JSON list) and returns the
