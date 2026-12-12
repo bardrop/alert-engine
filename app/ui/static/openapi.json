@@ -267,7 +267,7 @@
       }
      },
      "400": {
-      "description": "The rule cannot be backtested (a news rule, an intraday indicator, too many API credits) or the market data API rejected it",
+      "description": "The rule cannot be backtested (a news rule, an intraday indicator, an `EVAL:` symbol, too many API credits) or the market data API refused it (an unknown symbol, bad indicator params, a symbol outside the plan)",
       "content": {
        "application/json": {
         "schema": {
@@ -795,7 +795,7 @@
      "triggered_at": {
       "type": "string",
       "format": "date-time",
-      "description": "The tick's time, the daily candle's date at 00:00 UTC, or the press release's time."
+      "description": "When the price arrived (a live tick), the tick's timestamp (`/eval/ticks`), the daily candle's date at 00:00 UTC, or the press release's time."
      },
      "detected_at": {
       "type": "string",

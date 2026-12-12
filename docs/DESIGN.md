@@ -107,9 +107,12 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
   - The engine reads them from one bounded channel. A full channel blocks the reader, which keeps memory bounded. We never drop ticks, because a dropped tick can mean a missed crossing.
 - **Batches.** The loop blocks for one event, then drains up to 1,000 more without waiting. It applies all of them in order, then commits once. This gives low latency when quiet and high throughput under a flood.
 - **Index.** `map[symbol][]*ruleSlot`. A tick checks only its own symbol's rules (level 5).
-- **Candles.** Per (symbol, interval), built from tick time, never the wall clock.
+- **Candles.** Per (symbol, interval), built from each price's minute, never the wall clock.
+  - A live tick has two times (the organizers' answer). The WebSocket timestamp is the minute the price belongs to: it picks the bucket. The arrival is when the price happened: it is `triggered_at`. An eval tick has one time, used for both.
   - Buckets are aligned to UTC.
-  - A candle closes when the first tick of a later bucket arrives. Its close goes to that interval's indicators.
+  - A candle closes when the first tick of a later bucket arrives. Its close goes to that interval's indicators. An interval with no ticks makes no candle, as in Twelve Data's `/time_series`, which skips minutes with no trades.
+  - **Corrections.** A price for an older minute than the symbol's newest sets the close of that minute's closed candle (or fills a gap), unless a later minute of that candle set the close. Each candle remembers the minute that set its close; for candles from the API or the database that is unknown, so the bucket's final minute is assumed. The indicators are rebuilt on the changed history. The correction is not the current price; if it changed the candles, the symbol's rules are checked at once. *(Our call: firing at the correction is the earliest moment the new value is known. Waiting for the next tick would fire a cross on a tick that closes nothing.)*
+  - A stamp more than a minute after the arrival is not trusted (it would make every later price look late): the arrival minute is used.
 - **Indicators.** One instance per (symbol, interval, name, params), shared by every rule that uses it. Each is incremental: O(1) work per candle.
   - **Formulas.**
     - SMA.
@@ -120,9 +123,12 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
     - ROC = (close / close n candles ago − 1) × 100.
   - **Defaults** are the API's: rsi 14, macd 12/26/9, bbands 20/2/SMA.
   - **Readiness.** An indicator gives no value until it has enough candles (SMA after n, RSI after n+1). Until then the comparison is false.
-  - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. With a 500-candle warm-up the seed's weight drops below 1e-15, so real symbols match the API whatever the seeding.
-  - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, `outputsize` about 500, closed candles only). While warming, candles built from ticks are buffered and replayed after the warm-up candles.
-  - `EVAL:` symbols never call the API. Instead, from their first tick they keep the last 500 closed candles of every supported stream interval. A new indicator replays that history, so it sees the same candles it would have seen had it existed from the start. *(Our call: this is what "handled the same way as WebSocket ticks" means when a rule is added mid-stream.)*
+  - **History.** Each (symbol, interval) keeps 1,599 closed candles: the most any accepted indicator needs before its first value (MACD with slow and signal 800). So every indicator is ready again right after a restart, and a true rule does not fire a second time when its indicator comes back. A test checks every indicator against this bound.
+  - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. With a long warm-up the seed's weight drops below 1e-15, so real symbols match the API whatever the seeding.
+  - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, 1,599 closed candles). Candles built from ticks that are newer than the API's last one are kept.
+    - A failed fetch is tried again after 30 s, the wait doubling up to 10 min, 8 tries at most. A refused fetch (a 4xx but 429) is not tried again. Meanwhile the indicators warm from live candles.
+    - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped, so it cannot close later with an old price.
+  - `EVAL:` symbols never call the API. Instead, from their first tick they keep the last 1,599 closed candles of every supported stream interval. A new indicator replays that history, so it sees the same candles it would have seen had it existed from the start. *(Our call: this is what "handled the same way as WebSocket ticks" means when a rule is added mid-stream.)*
 - **`/eval/ticks`.** The engine first checks every tick in the request: symbols must start with `EVAL:`, and no tick may be before the last tick of its symbol (in the request or in saved state). If any tick fails, the reply is `400` and nothing is applied. Otherwise the engine applies the ticks, commits, and only then replies `200 {"accepted": N}`.
 - **Subscriptions.** The market worker keeps one WebSocket connection.
   - Creating a stream rule on a new symbol subscribes it at once.
@@ -136,6 +142,7 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
 - **One transaction per batch** writes the new alerts, the changed rule states and the changed symbol states together. After a crash, either all of a batch is saved or none of it is. There is no state where an alert exists but the engine thinks the rule has not fired, or the reverse.
 - **Fail-stop.** If a commit fails, the process exits and the restart reloads the last good state. In-memory state never runs ahead of disk.
 - **Daily alert ID:** `alert_id = <rule_id>:<symbol>:<date>`. A daily rule can fire at most once per candle, so the date is a natural key. Live daily evaluation keeps the same per (rule, symbol) state as the stream, and writes the alert and the state in one transaction.
+- **Stored IDs.** The daily and news workers insert alerts with `ON CONFLICT DO NOTHING`, so an ID already stored is a no-op (for example a news release re-dated after its id left the seen set). The stream loop keeps a plain insert: a repeat there would mean its state and alerts went out of step, so it fails stop.
 
 ## 10. Restart (level 3)
 
@@ -159,6 +166,11 @@ Restored state means an always-true rule stays `last = true` and does not fire a
   - **After that,** the worker evaluates each new closed candle in date order, and catches up on missed days after downtime.
   - **No full-window replay for live alerts.** A `field` is today's value, so a replay would apply it to past days and could add or drop firings.
   - **Backtest stays a pure replay,** because the README says a `field` is the same for every day of its window.
+- **Errors.** One test decides what the API refused for good: `market.Rejected`, an API error with a 4xx code but 429. The daily worker, the news worker, `/quotes` and the warm-up all use it.
+  - An indicator the API refuses (a bad name or params) is missing for the rules that read it, so they are false. The symbol's other rules still fire.
+  - A `429`, a server error or a network error fails the fetch, and the next pass tries again. It never counts as missing data.
+  - `detected_at` is taken when the data has arrived.
+  - A backtest answers `400` with the reason for a refused request and for `EVAL:` symbols, which have no history, and `502` only for an outage.
 - **Credits.** The worker fetches each symbol once for all its daily rules (time series, each distinct indicator, each fundamentals endpoint) and holds it. It fetches again only when a new daily candle may have closed (the next exchange midnight plus 65 minutes), when the data is a day old, or when a new rule reads something it does not hold. Backtests cost `symbols × (1 + indicators + endpoints)`, at most 100 per request, and responses are cached for 10 minutes.
 
 ## 11b. News path (level 8)
@@ -216,8 +228,8 @@ web/                         UI (level 9), embedded
 - `indicator`: values against known API numbers (`evals/public_candles.json`: `sma_20`, `rsi_14`).
 - `engine`: feed eval ticks, check alerts. Restart test: same DB file, new engine, more ticks, no repeats.
 - **Randomized check against a reference:** random rules and random tick streams go through the real engine and through a tiny, obviously-correct reference evaluator (no index, no batching, recompute everything). Alerts must match exactly. Same seed, same run.
-- **Invariants** are checked in code and crash on violation (fail-stop):
-  - tick time never goes back per symbol;
+- **Invariants**, each with a test:
+  - a symbol's newest minute never goes back: an older live minute is a correction, and `/eval/ticks` rejects an older tick;
   - `fire_seq` only grows;
   - a batch is committed before it is acked.
 - End to end: `evals/run_evals.py` against local and against Fly, plus the `kill -9` check.

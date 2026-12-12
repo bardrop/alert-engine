@@ -58,10 +58,29 @@ Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart
 
 - **Fire on the change.** Each (rule, symbol) keeps its state: the last result, the previous values a cross compares against, and a fire count. A rule fires when its condition goes from false to true.
 - **Fixed IDs.** `alert_id` is `<rule_id>:<symbol>:<fire_count>` on the stream, `<rule_id>:<symbol>:<candle date>` for daily rules and `<rule_id>:<symbol>:news:<release id>` for news rules. It is the table's primary key, so a firing cannot be stored twice.
+- **Stored IDs.** The daily and news workers skip an `alert_id` that is already stored, so a repeat is a no-op. The stream loop treats one as an error and fails stop, as it would mean its state and alerts went out of step.
 - **One transaction.** Alerts are written in the same SQLite transaction as the state that produced them (WAL, `synchronous=FULL`). After a crash, either both are on disk or neither is.
 - **Fail-stop.** If a commit fails, the process exits and restarts from the last commit, so memory never runs ahead of disk.
 - **Acknowledge after commit.** `/eval/ticks` replies only after its ticks and alerts are stored. A request is all or nothing. The endpoint is public, as the task asks.
 - **Deleted rules stay silent.** The stream loop removes a rule in order with ticks. The daily and news workers check inside their transaction that the rule still exists.
+
+## Stream ticks and candles
+
+These follow the organizers' answers in Slack.
+
+- **Two times per live tick.** The WebSocket timestamp is the minute the price belongs to, so it picks the candle. The price happened when it arrived, so the arrival is `triggered_at`, and latency is `detected_at − triggered_at`. An `/eval/ticks` tick has one time, used for both.
+- **Late prices correct the past.** A price for an older minute than the symbol's newest is a correction:
+  - It becomes the close of that minute's closed candle, or fills a gap, unless a later minute of that candle already set the close.
+  - The indicators are rebuilt on the corrected history, and the candle is saved again.
+  - It is not the current price. If it changed a closed candle, the symbol's rules are checked at once, with the correction's arrival as `triggered_at`.
+- **A candle closes on the first tick of the next interval.** An interval with no ticks makes no candle, for live and `EVAL:` symbols alike. Twelve Data's `/time_series` does the same: it skips minutes with no trades (BRK.A 1min on 2026-12-11 has 23 such gaps).
+- **Crosses happen on the closing tick.** An indicator changes only when a candle closes. So `crosses_above` or `crosses_below` on an indicator is true only on the tick that closes the candle where it crossed, and false on the next ticks. Inside `all`, every other part must hold on that same tick.
+- **Warm-up.** A live (symbol, interval) with indicator rules gets its closed candles from `/time_series` once per process.
+  - It asks for 1,599 candles, enough for every indicator we accept (MACD at the largest periods).
+  - A failed fetch is tried again after 30 s, with the wait doubling up to 10 min, 8 tries at most. A refused one (such as an unknown symbol) is not tried again.
+  - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped.
+  - `EVAL:` symbols get no warm-up: until an indicator has enough candles, every comparison with it is false.
+- **Restart.** Each commit saves what changed: the closed candles (the last 1,599 per symbol and interval), the open candles, and each symbol's last price and newest minute. So indicators are ready again at once.
 
 ## How credits are spent
 
@@ -69,11 +88,11 @@ The plan gives 610 credits a minute. Each user of the API has its own limiter, s
 
 | Budget | A minute | Spends on |
 | --- | --- | --- |
-| Stream warm-ups | 140 | One `/time_series` call (500 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
+| Stream warm-ups | 140 | One `/time_series` call (1,599 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once; at most 8 tries if it fails. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
 | Daily worker | 140 | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 65 min), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
 | News worker | 140 | One `/press_releases` call per symbol about once a minute, shared by all news rules on it (more pages only when a page is full). With more than 140 symbols the interval grows: 1,000 symbols are asked about every 7 minutes. |
 | Backtests | 140 | `symbols × (1 + indicators + endpoints)` per request, at most 100 (else `400` with the count). Responses are cached for 10 minutes. |
-| Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. |
+| Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. `EVAL:` symbols never call the API: only their last tick counts. |
 
 On `429` the client marks the minute as spent and waits for the next minute before it retries (at most twice). It never retries right away.
 
@@ -90,7 +109,7 @@ On `429` the client marks the minute as spent and waits for the next minute befo
 | Alert latency (`detected_at − triggered_at`) | p50 1 ms, p99 4 ms, max 6 ms |
 | Memory (RSS) | 15.8 MB empty, 33.5 MB with the rules, 44.7 MB after the run |
 
-Memory is bounded by design: at most 500 closed candles per (symbol, interval), one indicator instance per (symbol, interval, name, params), and a bounded event channel. Two more runs of 1,000,000 ticks each on the same server added only 0.9 MB and then 0.45 MB (p99 23.9 ms and 27.4 ms, 0 duplicates).
+Memory is bounded by design: at most 1,599 closed candles per (symbol, interval) (the bound was 500 when these runs were made), one indicator instance per (symbol, interval, name, params), and a bounded event channel. Two more runs of 1,000,000 ticks each on the same server added only 0.9 MB and then 0.45 MB (p99 23.9 ms and 27.4 ms, 0 duplicates).
 
 ## Level 8: news
 
@@ -108,7 +127,8 @@ A rule whose condition is `{"news": {}}` fires once for each new press release o
 
 ## Choices worth knowing
 
-- **Tick time.** Twelve Data WebSocket timestamps for crypto and forex are the start of the current minute (measured: the lag equals the seconds past the minute). So a live tick's time is its arrival time. `/eval/ticks` uses the timestamp you send.
+- **Daily data errors.** An indicator the API refuses (a bad name or params) makes only the rules that read it false; the symbol's other rules still fire. A `429` or a server error is tried again on the next pass and never counts as missing data. `detected_at` is when the data arrived.
+- **Backtest errors.** A refused request (a bad symbol, indicator or params, or a symbol outside the plan) is a `400` with the API's reason. `EVAL:` symbols have no price history, so a backtest on one is a `400` too. Only an API outage is a `502`.
 - **Closed candles only.** A daily candle counts once its day is over in the exchange time zone.
 - **New daily rule.** It fires at once if its condition holds on the last closed candle. `triggered_at` is that candle's date at 00:00 UTC. Crosses need the day before, as always.
 - **Backtest.** The day before the window only sets the starting state, so a condition that is already true on day 1 does not fire.
