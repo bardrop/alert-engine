@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/bardrop/alert-engine/app/alert"
+	"github.com/bardrop/alert-engine/app/daily"
 	"github.com/bardrop/alert-engine/app/engine"
 	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
@@ -65,8 +66,13 @@ func serve(ctx context.Context, cfg config) error {
 		return err
 	}
 
+	// One credit budget for every REST call; 10 of the plan's 610 per minute
+	// stay free as headroom.
+	client := market.NewClient("", cfg.APIKey, market.NewLimiter(600), log)
+
 	router := web.NewRouter(log)
 	rule.NewController(rules).Register(&router.RouterGroup)
+	daily.NewController(rules, daily.NewService(client)).Register(&router.RouterGroup)
 	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
 	engine.NewController(eng).Register(router.Group("/eval", web.BearerAuth(cfg.EvalToken)))
 	srv := &http.Server{

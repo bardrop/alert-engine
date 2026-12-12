@@ -44,7 +44,7 @@ func (s IndicatorSpec) label() string {
 }
 
 // streamOutputs lists the indicators the engine computes itself on intraday
-// candles, with their outputs (the first is the default).
+// candles, with their outputs (the first is the default, as in the API).
 var streamOutputs = map[string][]string{
 	"sma":    {"sma"},
 	"ema":    {"ema"},
@@ -96,21 +96,25 @@ func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) 
 		if _, ok := IntervalDuration(spec.Interval); !ok {
 			return nil, invalid(path+".interval", fmt.Sprintf("interval %q is not supported", spec.Interval), intervals)
 		}
-		if err := checkStream(path, &spec); err != nil {
-			return nil, err
+		if _, ok := streamOutputs[spec.Name]; !ok {
+			return nil, invalid(path+".name", fmt.Sprintf("indicator %q is not supported on intraday intervals", spec.Name),
+				"use one of: "+strings.Join(slices.Sorted(maps.Keys(streamOutputs)), ", ")+`, or interval "1day" for any API indicator`)
 		}
+	}
+	if err := checkOutput(path, &spec); err != nil {
+		return nil, err
 	}
 	u.indicator(spec)
 	return indicator{spec: spec, label: spec.label()}, nil
 }
 
-// checkStream validates an indicator the engine computes itself and fills in
-// its default output, so equal series get equal keys.
-func checkStream(path string, spec *IndicatorSpec) error {
+// checkOutput fills in and checks the output of an indicator we know, so
+// equal series get equal keys and the daily path knows which API value to
+// read. Other API indicators (1day only) keep what the rule says.
+func checkOutput(path string, spec *IndicatorSpec) error {
 	outputs, ok := streamOutputs[spec.Name]
 	if !ok {
-		return invalid(path+".name", fmt.Sprintf("indicator %q is not supported on intraday intervals", spec.Name),
-			"use one of: "+strings.Join(slices.Sorted(maps.Keys(streamOutputs)), ", ")+`, or interval "1day" for any API indicator`)
+		return nil
 	}
 	if spec.Output == "" {
 		spec.Output = outputs[0]

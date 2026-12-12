@@ -1,0 +1,222 @@
+// Package daily evaluates rules on closed daily candles: the backtest over
+// the last N trading days.
+package daily
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/market"
+	"github.com/bardrop/alert-engine/app/rule"
+)
+
+// Source is the market data the daily path reads: *market.Client in the
+// app, recorded API responses in tests.
+type Source interface {
+	TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error)
+	Indicator(ctx context.Context, symbol, name, interval string, params map[string]string, n int) ([]market.Point, error)
+	Fundamentals(ctx context.Context, endpoint, symbol string) (any, error)
+}
+
+// Hit is a day on which a rule would have fired.
+type Hit struct {
+	Symbol string
+	Date   string // YYYY-MM-DD, the candle's date
+	Values map[string]float64
+}
+
+// ValidationError is a request the daily path cannot serve; its text says
+// what to fix.
+type ValidationError struct{ Reason string }
+
+func (e *ValidationError) Error() string { return e.Reason }
+
+// symbolFetches bounds parallel symbol loads, to spread credit use.
+const symbolFetches = 4
+
+// Service runs rules over daily data.
+type Service struct{ src Source }
+
+// NewService returns a Service reading from src.
+func NewService(src Source) *Service { return &Service{src: src} }
+
+// Backtest replays the rule over each symbol's last days closed daily
+// candles. The day before the window only sets the starting state (a cross
+// needs a previous day; a condition already true does not fire on day 1).
+func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, error) {
+	for _, spec := range r.Parsed.Indicators {
+		if spec.Interval != condition.DailyInterval {
+			return nil, &ValidationError{fmt.Sprintf(
+				"backtest needs daily data: interval %s is intraday; use interval %q in the rule's indicators",
+				spec.Interval, condition.DailyInterval)}
+		}
+	}
+	perSymbol := make([][]Hit, len(r.Symbols))
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(symbolFetches)
+	for i, symbol := range r.Symbols {
+		g.Go(func() error {
+			data, err := s.load(ctx, r.Parsed, symbol, days+1)
+			if err != nil {
+				return err
+			}
+			perSymbol[i] = replay(r.Parsed, symbol, data)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return slices.Concat(perSymbol...), nil
+}
+
+func replay(c *condition.Condition, symbol string, d *series) []Hit {
+	var st condition.State
+	var hits []Hit
+	for i, candle := range d.candles {
+		fired, values := c.Step(dayEnv{d, i}, &st)
+		if fired && i > 0 {
+			hits = append(hits, Hit{Symbol: symbol, Date: candle.Date, Values: values})
+		}
+	}
+	return hits
+}
+
+// series is what a daily rule reads for one symbol.
+type series struct {
+	candles    []market.Candle               // closed, oldest first
+	indicators map[string]map[string]float64 // spec key → date → value
+	fields     map[string]float64            // path → current value; absent = missing
+}
+
+// dayEnv is the condition.Env of one candle of a series.
+type dayEnv struct {
+	d *series
+	i int
+}
+
+func (e dayEnv) Price() (float64, bool) { return e.d.candles[e.i].Close, true }
+
+func (e dayEnv) Indicator(spec condition.IndicatorSpec) (float64, bool) {
+	v, ok := e.d.indicators[spec.Key()][e.d.candles[e.i].Date]
+	return v, ok
+}
+
+func (e dayEnv) Field(path string) (float64, bool) {
+	v, ok := e.d.fields[path]
+	return v, ok
+}
+
+// load fetches n candles and everything the condition reads for symbol.
+func (s *Service) load(ctx context.Context, c *condition.Condition, symbol string, n int) (*series, error) {
+	candles, err := s.src.TimeSeries(ctx, symbol, condition.DailyInterval, n)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", symbol, err)
+	}
+	d := &series{candles: candles, indicators: map[string]map[string]float64{}, fields: map[string]float64{}}
+	for _, spec := range c.Indicators {
+		points, err := s.src.Indicator(ctx, symbol, spec.Name, spec.Interval, spec.Params, n)
+		if err != nil {
+			return nil, fmt.Errorf("%s %s: %w", symbol, spec.Name, err)
+		}
+		byDate := make(map[string]float64, len(points))
+		for _, p := range points {
+			if v, ok := output(p.Values, spec); ok {
+				byDate[p.Datetime] = v
+			}
+		}
+		d.indicators[spec.Key()] = byDate
+	}
+	for endpoint, paths := range byEndpoint(c.Fields) {
+		doc, err := s.src.Fundamentals(ctx, endpoint, symbol)
+		var apiErr *market.APIError
+		switch {
+		case errors.As(err, &apiErr):
+			continue // no such data for this symbol (an ETF has no earnings): its fields stay missing
+		case err != nil:
+			return nil, fmt.Errorf("%s %s: %w", symbol, endpoint, err)
+		}
+		for _, path := range paths {
+			if v, ok := lookupField(doc, path); ok {
+				d.fields[path] = v
+			}
+		}
+	}
+	return d, nil
+}
+
+// output picks the value a rule reads from an indicator row: the named
+// output, else the value named like the indicator, else the only value.
+func output(values map[string]float64, spec condition.IndicatorSpec) (float64, bool) {
+	if spec.Output != "" {
+		v, ok := values[spec.Output]
+		return v, ok
+	}
+	if v, ok := values[spec.Name]; ok {
+		return v, true
+	}
+	if len(values) == 1 {
+		for _, v := range values {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func byEndpoint(paths []string) map[string][]string {
+	out := map[string][]string{}
+	for _, p := range paths {
+		endpoint, _, _ := strings.Cut(p, ".")
+		out[endpoint] = append(out[endpoint], p)
+	}
+	return out
+}
+
+// lookupField reads "<endpoint>.<path>" from the endpoint's response. A
+// number in the path is an array index. The path is tried from the
+// response root, then under the key named like the endpoint, so both
+// "earnings.earnings.0.surprise_prc" and
+// "statistics.valuations_metrics.trailing_pe" resolve.
+func lookupField(doc any, path string) (float64, bool) {
+	parts := strings.Split(path, ".")
+	endpoint, rest := parts[0], parts[1:]
+	if v, ok := walk(doc, rest); ok {
+		return v, true
+	}
+	if root, ok := doc.(map[string]any); ok {
+		return walk(root[endpoint], rest)
+	}
+	return 0, false
+}
+
+func walk(node any, parts []string) (float64, bool) {
+	for _, p := range parts {
+		switch n := node.(type) {
+		case map[string]any:
+			node = n[p]
+		case []any:
+			i, err := strconv.Atoi(p)
+			if err != nil || i < 0 || i >= len(n) {
+				return 0, false
+			}
+			node = n[i]
+		default:
+			return 0, false
+		}
+	}
+	switch v := node.(type) {
+	case float64:
+		return v, true
+	case string:
+		f, err := strconv.ParseFloat(v, 64)
+		return f, err == nil
+	}
+	return 0, false
+}

@@ -160,3 +160,18 @@ func TestIndicatorSpecKeyIsCanonical(t *testing.T) {
 		t.Fatalf("keys differ:\n%s\n%s", ka, kb)
 	}
 }
+
+// Known indicators get their default output on 1day too, so the daily path
+// knows which API value to read.
+func TestDailyKnownIndicatorOutput(t *testing.T) {
+	c, err := Parse([]byte(`{"left":{"indicator":{"name":"bbands","interval":"1day"}},"op":"gt","right":{"value":1}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Indicators[0].Output; got != "upper_band" {
+		t.Fatalf("output = %q, want upper_band", got)
+	}
+	if _, err := Parse([]byte(`{"left":{"indicator":{"name":"macd","interval":"1day","output":"nope"}},"op":"gt","right":{"value":1}}`)); err == nil {
+		t.Fatal("an unknown output of a known indicator must be rejected on 1day too")
+	}
+}
