@@ -1,8 +1,12 @@
 package condition
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bardrop/alert-engine/app/indicator"
 )
 
 func TestParseErrors(t *testing.T) {
@@ -72,7 +76,37 @@ func TestParseErrors(t *testing.T) {
 			`condition.left.indicator: rsi: time_period must be a whole number`},
 		{"unknown param of a known indicator",
 			`{"left":{"indicator":{"name":"sma","interval":"1day","fast_period":5}},"op":"gt","right":{"value":1}}`,
-			`condition.left.indicator: sma: unknown param "fast_period"`},
+			`condition.left.indicator.fast_period: sma has no parameter "fast_period"; use one of: series_type, time_period`},
+		// A 1day indicator is checked against the API's own list. The API
+		// ignores an unknown param and swaps a bad choice for its default
+		// without a word, so both must fail here.
+		{"1day unknown indicator",
+			`{"left":{"indicator":{"name":"zzz_not_real","interval":"1day"}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.name: unknown indicator "zzz_not_real"; use one of: acos, ad, add`},
+		{"1day unknown output",
+			`{"left":{"indicator":{"name":"stoch","interval":"1day","output":"nope"}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.output: indicator "stoch" has no output "nope"; use one of: slow_d, slow_k`},
+		{"1day misspelled param",
+			`{"left":{"indicator":{"name":"adx","interval":"1day","time_perod":5}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.time_perod: adx has no parameter "time_perod"`},
+		{"1day period above 800",
+			`{"left":{"indicator":{"name":"rsi","interval":"1day","time_period":801}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.time_period: must be a whole number from 1 to 800, got "801"`},
+		{"1day period 0",
+			`{"left":{"indicator":{"name":"stoch","interval":"1day","fast_k_period":0}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.fast_k_period: must be a whole number from 1 to 800, got "0"`},
+		{"1day decimal whole number",
+			`{"left":{"indicator":{"name":"keltner","interval":"1day","multiplier":1.5}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.multiplier: must be a whole number from 1 to 800, got "1.5"`},
+		{"1day bad choice",
+			`{"left":{"indicator":{"name":"bbands","interval":"1day","ma_type":"FOO"}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.ma_type: "FOO" is not a choice; use one of: SMA, EMA, WMA, DEMA, TEMA, TRIMA, KAMA, MAMA, T3MA`},
+		{"1day bad series_type",
+			`{"left":{"indicator":{"name":"rsi","interval":"1day","series_type":"foo"}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.series_type: "foo" is not a choice; use one of: open, high, low, close, volume`},
+		{"1day bad bool",
+			`{"left":{"indicator":{"name":"dpo","interval":"1day","centered":"maybe"}},"op":"gt","right":{"value":1}}`,
+			`condition.left.indicator.centered: must be true or false, got "maybe"`},
 		{"reserved param of a known indicator",
 			`{"left":{"indicator":{"name":"sma","interval":"1day","outputsize":5}},"op":"gt","right":{"value":1}}`,
 			`condition.left.indicator.outputsize: reserved`},
@@ -201,5 +235,65 @@ func TestDailyKnownIndicatorOutput(t *testing.T) {
 	}
 	if _, err := Parse([]byte(`{"left":{"indicator":{"name":"macd","interval":"1day","output":"nope"}},"op":"gt","right":{"value":1}}`)); err == nil {
 		t.Fatal("an unknown output of a known indicator must be rejected on 1day too")
+	}
+}
+
+// The API computes 1day indicators, so its own rules apply there, not the
+// stream's: what the API takes is accepted, in the spelling the API uses.
+func TestDailyIndicatorsFollowTheAPI(t *testing.T) {
+	tests := []struct {
+		name      string
+		indicator string // the indicator object
+		params    map[string]string
+		output    string // "" means the first line of the API's answer
+	}{
+		{"a choice in any case", `{"name":"bbands","interval":"1day","ma_type":"ema"}`,
+			map[string]string{"ma_type": "EMA"}, "upper_band"},
+		{"volume, though the API's list leaves it out", `{"name":"rsi","interval":"1day","series_type":"Volume"}`,
+			map[string]string{"series_type": "volume"}, "rsi"},
+		{"a JSON bool", `{"name":"dpo","interval":"1day","centered":true}`,
+			map[string]string{"centered": "true"}, ""},
+		{"an indicator the list marks disabled", `{"name":"sin","interval":"1day"}`,
+			map[string]string{}, ""},
+		{"several lines and no output", `{"name":"stoch","interval":"1day"}`,
+			map[string]string{}, ""},
+		{"an output in any case", `{"name":"stoch","interval":"1day","output":"SLOW_D"}`,
+			map[string]string{}, "slow_d"},
+		{"a number past the list's range", `{"name":"bbands","interval":"1day","sd":60}`,
+			map[string]string{"sd": "60"}, "upper_band"},
+		{"the largest period", `{"name":"rsi","interval":"1day","time_period":800}`,
+			map[string]string{"time_period": "800"}, "rsi"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Parse([]byte(`{"left":{"indicator":` + tt.indicator + `},"op":"gt","right":{"value":1}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := c.Indicators[0]
+			if !maps.Equal(spec.Params, tt.params) || spec.Output != tt.output {
+				t.Fatalf("params %v, output %q; want %v, %q", spec.Params, spec.Output, tt.params, tt.output)
+			}
+		})
+	}
+}
+
+// The stream computes its indicators itself. Each must be one the API knows,
+// with the same outputs, so a rule reads the same line on 1min and on 1day.
+func TestStreamIndicatorsMatchTheAPIList(t *testing.T) {
+	if n := len(apiIndicators); n < 100 {
+		t.Fatalf("the API list has %d indicators, want the whole list (112 on 2026-12-12)", n)
+	}
+	for _, name := range indicator.Names() {
+		api, ok := apiIndicators[name]
+		if !ok {
+			t.Errorf("%s is not in the API list", name)
+			continue
+		}
+		got := slices.Sorted(maps.Keys(api.Outputs))
+		want := slices.Sorted(slices.Values(indicator.Outputs(name)))
+		if !slices.Equal(got, want) {
+			t.Errorf("%s outputs: API %v, stream %v", name, got, want)
+		}
 	}
 }

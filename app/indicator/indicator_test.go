@@ -201,7 +201,7 @@ func TestReadyWithinMaxCandles(t *testing.T) {
 		params := map[string]string{}
 		for key := range registry[name].defaults {
 			if strings.HasSuffix(key, "_period") {
-				params[key] = strconv.Itoa(maxPeriod)
+				params[key] = strconv.Itoa(MaxPeriod)
 			}
 		}
 		ind, err := New(name, params)

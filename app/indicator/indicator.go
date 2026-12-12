@@ -26,13 +26,14 @@ type Indicator interface {
 	Value(output string) (float64, bool)
 }
 
-// maxPeriod is the largest period the Twelve Data API accepts.
-const maxPeriod = 800
+// MaxPeriod is the largest period the Twelve Data API accepts. It refuses
+// any whole-number param outside 1 to MaxPeriod (checked 2026-12-12).
+const MaxPeriod = 800
 
 // MaxCandles is the most closed candles any indicator here needs before its
 // first value: MACD at the largest periods, whose first value is at close
 // slow+signal-1.
-const MaxCandles = 2*maxPeriod - 1
+const MaxCandles = 2*MaxPeriod - 1
 
 // kind describes one indicator: its outputs (the first is the default),
 // its params with the Twelve Data defaults, and its constructor.
@@ -104,11 +105,11 @@ func New(name string, params map[string]string) (Indicator, error) {
 // paramSet holds an indicator's params as strings, defaults filled in.
 type paramSet map[string]string
 
-// period parses a whole number of candles from 1 to maxPeriod.
+// period parses a whole number of candles from 1 to MaxPeriod.
 func (p paramSet) period(key string) (int, error) {
 	n, err := strconv.Atoi(p[key])
-	if err != nil || n < 1 || n > maxPeriod {
-		return 0, fmt.Errorf("%s must be a whole number from 1 to %d, got %q", key, maxPeriod, p[key])
+	if err != nil || n < 1 || n > MaxPeriod {
+		return 0, fmt.Errorf("%s must be a whole number from 1 to %d, got %q", key, MaxPeriod, p[key])
 	}
 	return n, nil
 }

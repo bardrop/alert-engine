@@ -71,7 +71,7 @@ func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) 
 	for _, k := range slices.Sorted(maps.Keys(obj)) {
 		v, ok := scalar(obj[k])
 		if !ok {
-			return nil, invalid(path+"."+k, "must be a string or a number", `for example "time_period": 14`)
+			return nil, invalid(path+"."+k, "must be a string, a number or a bool", `for example "time_period": 14`)
 		}
 		switch k {
 		case "name":
@@ -88,41 +88,39 @@ func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) 
 			spec.Params[k] = v
 		}
 	}
-	if spec.Name == "" || !paramName.MatchString(spec.Name) {
+	if spec.Name == "" {
 		return nil, invalid(path+".name", "missing", `name an indicator, for example "rsi"`)
 	}
-	intervals := "use one of: " + strings.Join(StreamIntervals(), ", ") + ", " + DailyInterval
 	if spec.Interval == "" {
-		return nil, invalid(path+".interval", "missing", intervals)
+		return nil, invalid(path+".interval", "missing",
+			"use one of: "+strings.Join(StreamIntervals(), ", ")+", "+DailyInterval)
 	}
-	if spec.Interval != DailyInterval {
-		if _, ok := IntervalDuration(spec.Interval); !ok {
-			return nil, invalid(path+".interval", fmt.Sprintf("interval %q is not supported", spec.Interval), intervals)
-		}
-		if !indicator.Supported(spec.Name) {
-			return nil, invalid(path+".name", fmt.Sprintf("indicator %q is not supported on intraday intervals", spec.Name),
-				"use one of: "+strings.Join(indicator.Names(), ", ")+`, or interval "1day" for any API indicator`)
-		}
+	var err error
+	if spec.Interval == DailyInterval {
+		err = checkAPI(path, &spec) // the API computes it
+	} else {
+		err = checkStream(path, &spec) // the engine computes it
 	}
-	if indicator.Supported(spec.Name) {
-		if err := checkKnown(path, &spec); err != nil {
-			return nil, err
-		}
+	if err != nil {
+		return nil, err
 	}
 	u.indicator(spec)
 	return indicatorOperand{spec: spec, label: spec.label()}, nil
 }
 
-// checkKnown validates an indicator the engine can compute: the same params
-// and ranges the API takes, checked now so a bad rule fails at creation. It
-// fills in the default output, so equal series get equal keys and the daily
-// path knows which API value to read.
-func checkKnown(path string, spec *IndicatorSpec) error {
-	params := maps.Clone(spec.Params)
-	if spec.Interval == DailyInterval {
-		delete(params, "series_type") // the API computes 1day; any series works there
+// checkStream validates an indicator the engine computes from ticks, with
+// the same params and ranges the API takes, so a bad rule fails at creation.
+// It fills in the default output, so equal series get equal keys.
+func checkStream(path string, spec *IndicatorSpec) error {
+	if _, ok := IntervalDuration(spec.Interval); !ok {
+		return invalid(path+".interval", fmt.Sprintf("interval %q is not supported", spec.Interval),
+			"use one of: "+strings.Join(StreamIntervals(), ", ")+", "+DailyInterval)
 	}
-	if _, err := indicator.New(spec.Name, params); err != nil {
+	if !indicator.Supported(spec.Name) {
+		return invalid(path+".name", fmt.Sprintf("indicator %q is not supported on intraday intervals", spec.Name),
+			"use one of: "+strings.Join(indicator.Names(), ", ")+`, or interval "1day" for any API indicator`)
+	}
+	if _, err := indicator.New(spec.Name, spec.Params); err != nil {
 		return invalid(path, err.Error(), "see the indicator parameters in GET /openapi.json")
 	}
 	outputs := indicator.Outputs(spec.Name)
@@ -136,9 +134,12 @@ func checkKnown(path string, spec *IndicatorSpec) error {
 	return nil
 }
 
-// scalar returns a JSON string or number as canonical text.
+// scalar returns a JSON string, number or bool as canonical text.
 func scalar(raw json.RawMessage) (string, bool) {
 	raw = bytes.TrimSpace(raw)
+	if s := string(raw); s == "true" || s == "false" {
+		return s, true
+	}
 	if len(raw) > 0 && raw[0] == '"' {
 		var s string
 		if json.Unmarshal(raw, &s) != nil {
