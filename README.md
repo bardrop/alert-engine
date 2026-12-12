@@ -79,7 +79,18 @@ On `429` the client marks the minute as spent and waits for the next minute befo
 
 ## Level 5: load numbers
 
-Pending: filled in from `go run . loadtest`.
+`go run . loadtest --users 300 --rules 3000 --symbols 1000 --ticks 100000` against a local server on a laptop (no API key, 8 senders, 100 ticks per request):
+
+| Measure | Result |
+| --- | --- |
+| Rules | 3,000 for 300 users, created in 0.2 s |
+| Ticks | 100,000 in 1.74 s: 57,498 ticks/s |
+| `POST /eval/ticks` latency (includes the SQLite commit) | p50 13.5 ms, p99 19.8 ms, max 22.9 ms |
+| Alerts | 11,134, and 0 duplicate `alert_id`s |
+| Alert latency (`detected_at − triggered_at`) | p50 1 ms, p99 4 ms, max 6 ms |
+| Memory (RSS) | 15.8 MB empty, 33.5 MB with the rules, 44.7 MB after the run |
+
+Memory is bounded by design: at most 500 closed candles per (symbol, interval), one indicator instance per (symbol, interval, name, params), and a bounded event channel. Two more runs of 1,000,000 ticks each on the same server added only 0.9 MB and then 0.45 MB (p99 23.9 ms and 27.4 ms, 0 duplicates).
 
 ## Level 8: news
 

@@ -13,5 +13,6 @@ func Execute() error {
 		SilenceErrors: true,
 	}
 	root.AddCommand(serveCmd())
+	root.AddCommand(loadtestCmd())
 	return root.Execute()
 }
