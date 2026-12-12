@@ -24,7 +24,7 @@ func (f fakeLive) LastPrice(symbol string) (float64, time.Time, bool) {
 type fakeSource struct {
 	prices map[string]float64
 	errs   map[string]error
-	block  bool // wait until the caller gives up
+	delay  time.Duration // answer after this long, unless ctx ends first
 
 	mu    sync.Mutex
 	calls []string
@@ -34,8 +34,9 @@ func (f *fakeSource) Price(ctx context.Context, symbol string) (float64, time.Ti
 	f.mu.Lock()
 	f.calls = append(f.calls, symbol)
 	f.mu.Unlock()
-	if f.block {
-		<-ctx.Done()
+	select {
+	case <-time.After(f.delay):
+	case <-ctx.Done():
 		return 0, time.Time{}, ctx.Err()
 	}
 	if err := f.errs[symbol]; err != nil {
@@ -144,10 +145,54 @@ func TestUnknownSymbolIsNotAskedForAgainForAWhile(t *testing.T) {
 	})
 }
 
+// The ask is shared, so a caller that leaves does not fail the others
+// waiting on it.
+func TestCanceledCallerDoesNotFailTheSharedAsk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45}, delay: time.Second}
+		s := NewService(fakeLive{}, src)
+
+		first, cancel := context.WithCancel(t.Context())
+		go s.Quotes(first, []string{"AAPL"})
+		synctest.Wait() // the first caller's ask is in flight
+		var got []Quote
+		done := make(chan struct{})
+		go func() {
+			got = s.Quotes(t.Context(), []string{"AAPL"})
+			close(done)
+		}()
+		synctest.Wait() // the second caller waits on the same ask
+		cancel()
+		<-done
+		if want := []Quote{{"AAPL", 338.45, time.Now()}}; !same(got, want) {
+			t.Errorf("Quotes = %v, want %v", got, want)
+		}
+		if asked := src.asked(); len(asked) != 1 {
+			t.Errorf("asked the API %d times, want 1 shared ask", len(asked))
+		}
+	})
+}
+
+// The shared ask has its own time limit: once it ends, the next caller asks
+// again instead of joining an ask that hangs.
+func TestSharedAskHasItsOwnTimeLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := &fakeSource{delay: time.Hour}
+		s := NewService(fakeLive{}, src)
+
+		s.Quotes(t.Context(), []string{"AAPL"})
+		synctest.Wait() // let the first ask finish, if it can
+		s.Quotes(t.Context(), []string{"AAPL"})
+		if n := len(src.asked()); n != 2 {
+			t.Errorf("asked the API %d times, want 2: the first ask gives up after %v", n, askTimeout)
+		}
+	})
+}
+
 func TestSlowAPIDoesNotHoldThePage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		s := NewService(fakeLive{}, &fakeSource{block: true})
+		s := NewService(fakeLive{}, &fakeSource{delay: time.Hour})
 
 		if got := s.Quotes(t.Context(), []string{"AAPL", "MSFT"}); len(got) != 0 {
 			t.Errorf("Quotes = %v, want none", got)

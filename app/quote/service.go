@@ -89,15 +89,23 @@ func (s *Service) quote(ctx context.Context, symbol string) (Quote, bool) {
 		return Quote{symbol, price, at}, true
 	}
 	if !strings.HasPrefix(symbol, engine.EvalPrefix) && !s.missed(symbol) {
-		v, err, _ := s.asks.Do(symbol, func() (any, error) {
+		// Callers of the symbol share the ask, so it runs on its own context:
+		// a caller that leaves does not fail the others.
+		ask := s.asks.DoChan(symbol, func() (any, error) {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), askTimeout)
+			defer cancel()
 			p, asOf, err := s.src.Price(ctx, symbol)
+			if market.Rejected(err) {
+				s.miss(symbol)
+			}
 			return Quote{symbol, p, asOf}, err
 		})
-		if err == nil {
-			return v.(Quote), true
-		}
-		if market.Rejected(err) {
-			s.miss(symbol)
+		select {
+		case res := <-ask:
+			if res.Err == nil {
+				return res.Val.(Quote), true
+			}
+		case <-ctx.Done():
 		}
 	}
 	return Quote{symbol, price, at}, live
