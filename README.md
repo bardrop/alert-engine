@@ -43,7 +43,7 @@ fly deploy    # one machine, a volume at /data, restart policy "always"
 | 6 Fundamentals | done | `{"field": "<endpoint>.<path>"}` over 22 endpoints; a missing path makes the comparison false. |
 | 7 Daily under load | done | A worker fetches each symbol once for all its rules, and again only when a new daily candle may have closed. Its own credit budget. |
 | 8 News and earnings | done | `{"news": {}}` fires once for each new press release of the rule's symbols (below). Earnings through `field` (`earnings.earnings.0.surprise_prc`). |
-| 9 UI | done | `/`: your alerts with live prices and what keeps each one from working, the fired log, a create panel with symbol search, a guided builder and a JSON tab, opt-in desktop notifications. |
+| 9 UI | done | `/`: your alerts with live prices and what keeps each one from working, the fired log, a create panel with symbol search, a guided builder and a JSON tab, opt-in desktop notifications. New firings show "New" until you look: 2 s with the tab in front, or at once when the pointer is over the list; a background tab keeps them New and counts them in its title. |
 
 Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart 3/3, daily 13/13, fundamentals 3/3.
 

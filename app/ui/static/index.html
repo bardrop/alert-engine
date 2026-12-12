@@ -124,6 +124,7 @@ select:disabled { color: var(--muted); cursor: default; }
 /* the one motion: something new washes blue, then settles */
 @keyframes wash { from { background-color: var(--callout); } to { background-color: rgba(233, 240, 255, 0); } }
 .fresh { animation: wash 2s ease-out; }
+.fire.was-new { animation: wash 4s ease-out; }
 
 /* ---------- top bar ---------- */
 .top {
@@ -410,6 +411,7 @@ input.w-out { width: 100px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+  .fire.was-new { background-color: var(--callout); }
 }
 </style>
 </head>
@@ -1716,6 +1718,7 @@ function addAlerts(batch, flash) {
   while (ol.children.length > SHOW) ol.lastElementChild.remove();
   for (const id of new Set(fresh.map(a => a.rule_id))) updateFiredMeta(id);
   updateFeedMeta();
+  seeSoon();
   if (fresh.some(a => !ruleMeta.has(a.rule_id))) loadRules(true);
   if (flash) {
     const syms = [...new Set(newest.map(a => a.symbol))].slice(0, 5).join(', ');
@@ -1757,12 +1760,31 @@ function refreshFeedNames() {
     el.textContent = ruleName(el.getAttribute('data-rule'));
   });
 }
-function markAllSeen() {
+// markAllSeen moves the seen mark past every alert. The alerts that were New
+// keep a fading highlight for 4 s. Only the button moves keyboard focus.
+function markAllSeen(moveFocus) {
+  clearTimeout(seenTimer);
   seenMark = alerts.reduce((m, a) => (a.detected_at > m ? a.detected_at : m), seenMark || '');
   store(keySeen(user), seenMark);
-  document.querySelectorAll('#feedList .pill.new').forEach(el => el.remove());
+  document.querySelectorAll('#feedList .pill.new').forEach(el => {
+    const li = el.closest('.fire');
+    el.remove();
+    if (!li) return;
+    li.classList.add('was-new');
+    setTimeout(() => li.classList.remove('was-new'), 4000);
+  });
   updateFeedMeta();
-  $('firedTitle').focus();
+  if (moveFocus) $('firedTitle').focus();
+}
+// Alerts are seen on their own when someone is looking: 2 s after they arrive
+// or after the user comes back, while the tab is visible and focused, or at
+// once when the pointer enters the Fired list. A background tab keeps them New.
+let seenTimer = 0;
+const looking = () => document.visibilityState === 'visible' && document.hasFocus();
+const hasUnseen = () => seenMark != null && alerts.some(a => a.detected_at > seenMark);
+function seeSoon() {
+  clearTimeout(seenTimer);
+  if (looking() && hasUnseen()) seenTimer = setTimeout(() => { if (looking()) markAllSeen(false); }, 2000);
 }
 // A user's first visit starts with everything seen, not a wall of "New".
 function settleFirstVisit() {
@@ -1878,6 +1900,7 @@ async function switchUser(id) {
   polling = false; pollAgain = false;
   rules = []; shownRules = []; rulesLoaded = false; ruleMeta.clear(); ruleUI.clear(); ruleEls.clear();
   alerts = []; seenIds.clear(); firedBy.clear(); filter = null;
+  clearTimeout(seenTimer);
   seenMark = load(keySeen(id));
   firstVisit = seenMark == null;
   $('rulesErr').hidden = true;
@@ -1926,7 +1949,8 @@ function boot() {
   tablist($('viewTabs'), go);
   tablist($('kindTabs'), v => { kindFilter = v; selectTab($('kindTabs'), v); renderRules(); });
   $('search').addEventListener('input', e => { query = e.target.value; renderRules(); });
-  $('markSeen').addEventListener('click', markAllSeen);
+  $('markSeen').addEventListener('click', () => markAllSeen(true));
+  $('feedList').addEventListener('pointerenter', () => { if (hasUnseen()) markAllSeen(false); });
 
   // the panel
   const sheet = $('sheet');
@@ -1997,7 +2021,9 @@ function boot() {
   });
   $('clearBtn').addEventListener('click', () => { resetForm(null); $('ruleName').focus(); });
 
-  window.addEventListener('focus', () => loadRules(true));
+  window.addEventListener('focus', () => { loadRules(true); seeSoon(); });
+  window.addEventListener('blur', () => clearTimeout(seenTimer));
+  document.addEventListener('visibilitychange', seeSoon);
   setInterval(() => loadRules(true), 15000);
   setInterval(pollQuotes, QUOTE_MS);
 
