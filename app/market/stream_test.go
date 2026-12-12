@@ -64,10 +64,9 @@ func TestStreamSubscribesDeliversAndReconnects(t *testing.T) {
 	defer srv.Close()
 
 	ticks := make(chan got, 10)
-	s := NewStream("KEY", func(symbol string, price float64, minute, at time.Time) {
+	s := NewStream("ws"+strings.TrimPrefix(srv.URL, "http"), "KEY", func(symbol string, price float64, minute, at time.Time) {
 		ticks <- got{symbol, price, minute, at}
 	}, slog.New(slog.DiscardHandler))
-	s.url = "ws" + strings.TrimPrefix(srv.URL, "http")
 	s.readTimeout = time.Second // a silent connection is dropped after 1 s
 	s.Subscribe("BTC/USD")
 
@@ -129,9 +128,15 @@ func TestTickMinute(t *testing.T) {
 }
 
 func TestRedactHidesKey(t *testing.T) {
-	s := NewStream("SECRETKEY", nil, slog.New(slog.DiscardHandler))
+	s := NewStream("", "SECRETKEY", nil, slog.New(slog.DiscardHandler))
 	if got := s.redact(&testErr{"dial wss://x/?apikey=SECRETKEY failed"}); strings.Contains(got, "SECRETKEY") {
 		t.Fatalf("key leaked: %s", got)
+	}
+}
+
+func TestNewStreamDefaultURL(t *testing.T) {
+	if s := NewStream("", "KEY", nil, slog.New(slog.DiscardHandler)); s.url != "wss://ws.twelvedata.com/v1/quotes/price" {
+		t.Fatalf("url = %q, want the Twelve Data stream", s.url)
 	}
 }
 

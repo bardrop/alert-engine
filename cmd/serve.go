@@ -63,16 +63,16 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(warmUpCredits), log)
-	backtests := market.NewClient("", cfg.APIKey, market.NewLimiter(backtestCredits), log)
-	dailyData := market.NewClient("", cfg.APIKey, market.NewLimiter(dailyCredits), log)
-	newsData := market.NewClient("", cfg.APIKey, market.NewLimiter(newsCredits), log)
-	prices := market.NewClient("", cfg.APIKey, market.NewLimiter(quoteCredits), log)
+	warmUps := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(warmUpCredits), log)
+	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(backtestCredits), log)
+	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(dailyCredits), log)
+	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(newsCredits), log)
+	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits), log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callback closes over eng, which is set right after.
 	var eng *engine.Engine
-	stream := market.NewStream(cfg.APIKey, func(symbol string, price float64, minute, at time.Time) {
+	stream := market.NewStream(cfg.WSURL, cfg.APIKey, func(symbol string, price float64, minute, at time.Time) {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: at, Minute: minute})
 	}, log)
 	eng = engine.New(conn, stream, warmUps, log)

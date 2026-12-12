@@ -118,7 +118,7 @@ func TestLoadtestEndToEnd(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	// EVAL: symbols never use the live feed or the history API, so idle
 	// real ones are enough.
-	eng := engine.New(conn, market.NewStream("", nil, log), market.NewClient("", "", market.NewLimiter(1), log), log)
+	eng := engine.New(conn, market.NewStream("", "", nil, log), market.NewClient("", "", market.NewLimiter(1), log), log)
 	if err := eng.Load(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}

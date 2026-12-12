@@ -1,6 +1,7 @@
 package market
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,11 +34,12 @@ type Stream struct {
 	wake    chan struct{}   // pending has symbols
 }
 
-// NewStream returns a Stream that calls onTick for every price event, with
-// the minute the price belongs to and the time it arrived.
-func NewStream(apiKey string, onTick func(symbol string, price float64, minute, at time.Time), log *slog.Logger) *Stream {
+// NewStream returns a Stream on url that calls onTick for every price event,
+// with the minute the price belongs to and the time it arrived. url "" means
+// wss://ws.twelvedata.com/v1/quotes/price.
+func NewStream(url, apiKey string, onTick func(symbol string, price float64, minute, at time.Time), log *slog.Logger) *Stream {
 	return &Stream{
-		url:         streamURL,
+		url:         cmp.Or(url, streamURL),
 		apiKey:      apiKey,
 		onTick:      onTick,
 		log:         log,
