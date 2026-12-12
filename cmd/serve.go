@@ -13,6 +13,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/bardrop/alert-engine/app/alert"
+	"github.com/bardrop/alert-engine/app/engine"
+	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
 	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
@@ -46,10 +49,26 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	rules := rule.NewService(rule.NewRepository(conn))
+	// The stream calls the engine and the engine subscribes the stream, so
+	// the callback closes over eng, which is set right after.
+	var eng *engine.Engine
+	stream := market.NewStream(cfg.APIKey, func(symbol string, price float64, ts time.Time) {
+		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: ts})
+	}, log)
+	eng = engine.New(conn, stream, log)
+	rules := rule.NewService(rule.NewRepository(conn), eng)
+	all, err := rules.All(ctx)
+	if err != nil {
+		return err
+	}
+	if err := eng.Load(ctx, all); err != nil {
+		return err
+	}
 
 	router := web.NewRouter(log)
 	rule.NewController(rules).Register(&router.RouterGroup)
+	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
+	engine.NewController(eng).Register(router.Group("/eval", web.BearerAuth(cfg.EvalToken)))
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           router,
@@ -57,6 +76,12 @@ func serve(ctx context.Context, cfg config) error {
 	}
 
 	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return eng.Run(ctx) })
+	if cfg.APIKey != "" {
+		g.Go(func() error { return stream.Run(ctx) })
+	} else {
+		log.Warn("TWELVEDATA_API_KEY is not set: no live feed, only /eval/ticks")
+	}
 	g.Go(func() error {
 		log.Info("listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
