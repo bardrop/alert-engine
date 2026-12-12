@@ -72,14 +72,15 @@ flowchart TB
 - `indicator`: `{"name", "interval", ...params}`.
   - Stream intervals: `1min 5min 15min 30min 45min 1h 2h 4h`. Daily: `1day`. Anything else: `400`.
   - Stream: only `sma ema rsi macd bbands roc`, computed by us (level 4).
-  - Daily: any API indicator; params pass through to the API.
-  - Multi-output indicators take an optional `"output"` (for example `"macd_signal"`). The default is the first value the API returns (`macd`, `upper_band`).
+  - Daily: any indicator in Twelve Data's own list, checked at create against a snapshot of `/technical_indicators` in `app/condition/technical_indicators.json` (112 indicators, with each one's parameters, their types and choices, and its outputs). An unknown name, parameter or output is a `400`; so is a choice not in the list and a whole number outside 1 to 800, which the API also refuses. *(Why: the API answers a bad choice with its default, `ma_type=FOO` gives SMA, and ignores an unknown parameter, so the rule would run on something the user did not ask for.)* Choices are matched in any case and stored in the API's spelling.
+  - Multi-output indicators take an optional `"output"` (for example `"macd_signal"`). The default is the first line the API returns (`macd`, `upper_band`; `stoch` gives `slow_k`, though the list names its outputs in another order).
 - `field`: `"<endpoint>.<path>"`, for example `earnings.earnings.0.surprise_prc`. A number in the path is an array index. If the path is missing, every comparison with it is false. Daily rules only.
 
 **Operators.** `gt gte lt lte` compare current values. `crosses_above`: previous `left <= right` and now `left > right`. `crosses_below` is the reverse.
 - Each comparison node keeps its previous `(left, right)` per rule and symbol.
 - With no previous values, a cross is false. So the first tick never crosses.
 - A missing value (indicator not warm yet, missing field) makes the comparison false and clears the previous values.
+- A warm-up and a correction change the past, so neither is a crossing. After a warm-up the previous values are set to the new readings, with no firing (`Rebase`). A correction rechecks the rules with crosses held false (`Recheck`): a level that now holds fires, a cross does not.
 
 **Firing.** Per (rule, symbol), keep `last` (bool, starts false).
 - On every evaluation: if `now && !last`, fire. Then set `last = now`.
@@ -111,7 +112,7 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
   - A live tick has two times (the organizers' answer). The WebSocket timestamp is the minute the price belongs to: it picks the bucket. The arrival is when the price happened: it is `triggered_at`. An eval tick has one time, used for both.
   - Buckets are aligned to UTC.
   - A candle closes when the first tick of a later bucket arrives. Its close goes to that interval's indicators. An interval with no ticks makes no candle, as in Twelve Data's `/time_series`, which skips minutes with no trades.
-  - **Corrections.** A price for an older minute than the symbol's newest sets the close of that minute's closed candle (or fills a gap), unless a later minute of that candle set the close. Each candle remembers the minute that set its close; for candles from the API or the database that is unknown, so the bucket's final minute is assumed. The indicators are rebuilt on the changed history. The correction is not the current price; if it changed the candles, the symbol's rules are checked at once. *(Our call: firing at the correction is the earliest moment the new value is known. Waiting for the next tick would fire a cross on a tick that closes nothing.)*
+  - **Corrections.** A price for an older minute than the symbol's newest sets the close of that minute's closed candle (or fills a gap), unless a later minute of that candle set the close. Each candle remembers the minute that set its close; for candles from the API or the database that is unknown, so the bucket's final minute is assumed. The indicators are rebuilt on the changed history. The correction is not the current price; if it changed the candles, the symbol's rules are checked again at once, with crosses held false. *(Our call: a level that now holds fires at the earliest moment the new value is known. A cross would compare a rewritten past with the present, so it is not one.)*
   - A stamp more than a minute after the arrival is not trusted (it would make every later price look late): the arrival minute is used.
 - **Indicators.** One instance per (symbol, interval, name, params), shared by every rule that uses it. Each is incremental: O(1) work per candle.
   - **Formulas.**
@@ -123,7 +124,7 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
     - ROC = (close / close n candles ago − 1) × 100.
   - **Defaults** are the API's: rsi 14, macd 12/26/9, bbands 20/2/SMA.
   - **Readiness.** An indicator gives no value until it has enough candles (SMA after n, RSI after n+1). Until then the comparison is false.
-  - **History.** Each (symbol, interval) keeps 1,599 closed candles: the most any accepted indicator needs before its first value (MACD with slow and signal 800). So every indicator is ready again right after a restart, and a true rule does not fire a second time when its indicator comes back. A test checks every indicator against this bound.
+  - **History.** Each (symbol, interval) keeps 1,599 closed candles: the most any accepted indicator needs before its first value (MACD with slow and signal 800). So every indicator is ready again right after a restart, and a true rule does not fire a second time when its indicator comes back. A test checks every indicator against this bound. When the window slides past its bound, the indicators are rebuilt on it, so a running EMA reads the same as one rebuilt after a restart.
   - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. With a long warm-up the seed's weight drops below 1e-15, so real symbols match the API whatever the seeding.
   - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, 1,599 closed candles). Candles built from ticks that are newer than the API's last one are kept.
     - A failed fetch is tried again after 30 s, the wait doubling up to 10 min, 8 tries at most. A refused fetch (a 4xx but 429) is not tried again. Meanwhile the indicators warm from live candles.
@@ -167,7 +168,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
   - **No full-window replay for live alerts.** A `field` is today's value, so a replay would apply it to past days and could add or drop firings.
   - **Backtest stays a pure replay,** because the README says a `field` is the same for every day of its window.
 - **Errors.** One test decides what the API refused for good: `market.Rejected`, an API error with a 4xx code but 429. The daily worker, the news worker, `/quotes` and the warm-up all use it.
-  - An indicator the API refuses (a bad name or params) is missing for the rules that read it, so they are false. The symbol's other rules still fire.
+  - An indicator the API refuses is missing for the rules that read it, so they are false, and their `problems` say why. The symbol's other rules still fire. So does a fundamentals endpoint the API has no data for (an ETF has no earnings).
   - A `429`, a server error or a network error fails the fetch, and the next pass tries again. It never counts as missing data.
   - `detected_at` is taken when the data has arrived.
   - A backtest answers `400` with the reason for a refused request and for `EVAL:` symbols, which have no history, and `502` only for an outage.
@@ -180,6 +181,18 @@ Restored state means an always-true rule stays `last = true` and does not fire a
 - **One poll per symbol** about once a minute serves every news rule on it. It asks for releases since the oldest rule on the symbol was made, a day back at most, with `timezone=UTC`, 10 a page, until a short page (5 pages at most). A release that shows up late in the API, or during downtime, still fires.
 - **Exactly once:** each (rule, symbol) stores the release ids it has seen in `rule_state`, in the same transaction as the alerts; `alert_id` is `<rule_id>:<symbol>:news:<release id>`. Ids older than the look-back are dropped, and older releases are ignored, so dropping them cannot bring one back.
 - Each language version of a release is its own item in the API (own id and time), so each fires once. A symbol the API refuses waits 30 minutes.
+
+## 11c. Problems: nothing fails without a word
+
+A rule can stop working after it was taken: the feed refuses its symbol, a warm-up gives up, the API refuses an indicator. Each evaluator (engine, daily worker, news worker) implements `rule.Diagnoser`: `Problems(rule) []Problem`. It keeps its problems in a `rule.ProblemSet` by symbol and topic (`feed`, `history 5min`, `data`, `indicator <key>`, `fundamentals <endpoint>`, `news`), sets one when it sees the cause and clears it when the cause goes away. `GET /rules` and the create answer ask each evaluator for the rule's problems and show them as `problems: [{"symbol", "reason"}]`, `[]` when there are none. A backtest answers with `problems` too. Problems live in memory: after a restart each evaluator finds them again on its first pass.
+
+The feed's `subscribe-status` lists the symbols it took and refused (checked live on 2026-12-12: `"status": "warning"` with `success` and `fails` when some failed, `"error"` when all did); each reaches the engine.
+
+## 11d. Symbols
+
+A rule's symbols are checked at create against Twelve Data's eight free lists (about 415,000 symbols), exact spelling: a symbol in another case is a `400` that names the right spelling, and an exchange suffix is a `400` with the plain symbol. `EVAL:` symbols skip the check. Stored rules are never checked again, so a boot never fails on a delisted symbol.
+- The list is one slice sorted by lowercase form: one binary search finds a symbol and every spelling of it (17 MB; a set plus a lowercase map took 50 MB). `GET /symbols?q=` uses the same search for the page.
+- It is kept in `symbols.txt` next to the DB, written to a temp file, synced and renamed, and loaded before the server listens, so a restart checks rules at once. It is fetched again once a day; a failed fetch keeps the old list. Until the first list loads, a rule on a market symbol is a `503` with `Retry-After`: never a `201` for a symbol that was not checked.
 
 ## 12. Storage (SQLite, WAL, pure-Go driver `modernc.org/sqlite`)
 
@@ -198,11 +211,14 @@ As in the task README:
 - `GET /users/{id}/alerts?since=` (by `detected_at`, oldest first)
 - `GET .../backtest?days=`
 - `POST /eval/ticks` (public, as the task asks)
-- `GET /quotes?symbols=` (latest prices, for the page)
+- `GET /quotes?symbols=` (latest prices, for the page; each symbol without one is in `missing`, with why)
+- `GET /symbols?q=&limit=` (symbol search, for the page)
 
 Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` describes every endpoint and the rule schema, for people and AI agents. `GET /healthz` is used by Fly.
 
-Middleware, in order: recover (JSON 500), slog request log, request body limit. No auth: the task asks for public endpoints.
+Requests are strict: an unknown field, a key in another case, a key sent twice, an unknown or repeated query parameter, or a body on `GET` or `DELETE` is a `400`. *(Why: each would otherwise be ignored without a word, and the client would think it was obeyed.)*
+
+Middleware, in order: recover (JSON 500), slog request log, a check that `GET`, `HEAD` and `DELETE` carry no body, request body limit. Each route lists the query parameters it takes. No auth: the task asks for public endpoints.
 
 ## 14. Code layout
 

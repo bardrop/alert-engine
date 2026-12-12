@@ -19,6 +19,8 @@ go run . serve                  # or `make run`, which reads .env
 | `PORT` | `8080` | HTTP port |
 | `DB_PATH` | `data/engine.db` | SQLite file (WAL) |
 | `TWELVEDATA_API_KEY` | none | without it: no live feed, no daily or news data; `/eval/ticks` still works |
+| `TWELVEDATA_REST_URL` | `https://api.twelvedata.com` | REST base URL, for a simulator |
+| `TWELVEDATA_WS_URL` | `wss://ws.twelvedata.com/v1/quotes/price` | price stream URL, for a simulator |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ```sh
@@ -41,7 +43,7 @@ fly deploy    # one machine, a volume at /data, restart policy "always"
 | 6 Fundamentals | done | `{"field": "<endpoint>.<path>"}` over 22 endpoints; a missing path makes the comparison false. |
 | 7 Daily under load | done | A worker fetches each symbol once for all its rules, and again only when a new daily candle may have closed. Its own credit budget. |
 | 8 News and earnings | done | `{"news": {}}` fires once for each new press release of the rule's symbols (below). Earnings through `field` (`earnings.earnings.0.surprise_prc`). |
-| 9 UI | done | `/`: your alerts with live prices, the fired log, a create panel with a guided builder and a JSON tab, opt-in desktop notifications. |
+| 9 UI | done | `/`: your alerts with live prices and what keeps each one from working, the fired log, a create panel with symbol search, a guided builder and a JSON tab, opt-in desktop notifications. |
 
 Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart 3/3, daily 13/13, fundamentals 3/3.
 
@@ -72,15 +74,16 @@ These follow the organizers' answers in Slack.
 - **Late prices correct the past.** A price for an older minute than the symbol's newest is a correction:
   - It becomes the close of that minute's closed candle, or fills a gap, unless a later minute of that candle already set the close.
   - The indicators are rebuilt on the corrected history, and the candle is saved again.
-  - It is not the current price. If it changed a closed candle, the symbol's rules are checked at once, with the correction's arrival as `triggered_at`.
+  - It is not the current price. If it changed a closed candle, the symbol's rules are checked again at once, with the correction's arrival as `triggered_at`. A level that now holds fires. A cross does not: a correction changes the past, it is not a new crossing.
 - **A candle closes on the first tick of the next interval.** An interval with no ticks makes no candle, for live and `EVAL:` symbols alike. Twelve Data's `/time_series` does the same: it skips minutes with no trades (BRK.A 1min on 2026-12-11 has 23 such gaps).
 - **Crosses happen on the closing tick.** An indicator changes only when a candle closes. So `crosses_above` or `crosses_below` on an indicator is true only on the tick that closes the candle where it crossed, and false on the next ticks. Inside `all`, every other part must hold on that same tick.
 - **Warm-up.** A live (symbol, interval) with indicator rules gets its closed candles from `/time_series` once per process.
   - It asks for 1,599 candles, enough for every indicator we accept (MACD at the largest periods).
   - A failed fetch is tried again after 30 s, with the wait doubling up to 10 min, 8 tries at most. A refused one (such as an unknown symbol) is not tried again.
   - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped.
+  - A warm-up never fires. It only sets the values the next tick compares against, so a cross needs a real crossing after it.
   - `EVAL:` symbols get no warm-up: until an indicator has enough candles, every comparison with it is false.
-- **Restart.** Each commit saves what changed: the closed candles (the last 1,599 per symbol and interval), the open candles, and each symbol's last price and newest minute. So indicators are ready again at once.
+- **Restart.** Each commit saves what changed: the closed candles (the last 1,599 per symbol and interval), the open candles, and each symbol's last price and newest minute. So indicators are ready again at once. When the 1,599-candle window slides, the running indicators are rebuilt on it, so they read the same as after a restart.
 
 ## How credits are spent
 
@@ -125,9 +128,19 @@ A rule whose condition is `{"news": {}}` fires once for each new press release o
 - **Translations.** The API lists each language version of a release as its own item, with its own id and time, so each fires once.
 - **No backtest.** Backtesting a news rule answers `400` with the reason.
 
+## Nothing fails silently
+
+A request the engine can't serve as asked is a `400` that says what to fix. A rule that can't work after it was taken says why in `GET /rules`.
+
+- **Strict requests.** An unknown field (rule body, ticks), a key in another case (`"Name"`), a key sent twice, an unknown or repeated query parameter, or a body on `GET` or `DELETE` is a `400`.
+- **Symbols are checked at create.** Against Twelve Data's own lists (stocks, ETFs, funds, bonds, indices, forex, crypto, commodities: about 415,000 symbols), exact spelling only. `"eth/usd"` is a `400` with `use "ETH/USD"`; `"AAPL:NASDAQ"` is a `400` with the plain symbol. `EVAL:` symbols skip the check. The list is fetched once a day and kept in `symbols.txt` next to the DB, so a restart checks at once. Until the first list loads, a rule on a market symbol is a `503` with `Retry-After: 30`, never a `201`. `GET /symbols?q=eth` searches the list (the page uses it).
+- **Daily indicators are checked against the API's own list.** `app/condition/technical_indicators.json` is Twelve Data's `/technical_indicators` (112 indicators). An unknown name, parameter or output, a value that is not one of a parameter's choices, or a whole number outside 1 to 800 is a `400`. The API would quietly use its default for a bad choice (`ma_type=FOO` gives SMA) and ignore an unknown parameter. A rule without `output` reads the API's first line, as the spec says (`stoch` gives `slow_k`).
+- **Problems on the rule.** Each rule in `GET /rules` has `problems`: `[{"symbol", "reason"}]`, `[]` when nothing is wrong. They come from the evaluators and clear when the cause goes away: the price stream refused the symbol, a warm-up gave up, the daily data could not be fetched, the API refused an indicator or has no fundamentals for the symbol, a news poll failed, or more releases came out than a poll reads. A backtest answers with `problems` too. The page shows them under the rule.
+- **Prices.** `GET /quotes` lists each symbol it has no price for in `missing`, with the reason.
+
 ## Choices worth knowing
 
-- **Daily data errors.** An indicator the API refuses (a bad name or params) makes only the rules that read it false; the symbol's other rules still fire. A `429` or a server error is tried again on the next pass and never counts as missing data. `detected_at` is when the data arrived.
+- **Daily data errors.** An indicator the API refuses makes only the rules that read it false; the symbol's other rules still fire, and the rules show the refusal. A `429` or a server error is tried again on the next pass and never counts as missing data. `detected_at` is when the data arrived.
 - **Backtest errors.** A refused request (a bad symbol, indicator or params, or a symbol outside the plan) is a `400` with the API's reason. `EVAL:` symbols have no price history, so a backtest on one is a `400` too. Only an API outage is a `502`.
 - **Closed candles only.** A daily candle counts once its day is over in the exchange time zone.
 - **New daily rule.** It fires at once if its condition holds on the last closed candle. `triggered_at` is that candle's date at 00:00 UTC. Crosses need the day before, as always.
@@ -147,6 +160,7 @@ app/market/             Twelve Data: REST client, credit limiter, WebSocket stre
 app/daily/              backtest service, live daily worker
 app/news/               news worker: polls press releases, fires news rules
 app/quote/              GET /quotes: latest prices for the page
+app/symbol/             Twelve Data's symbol lists: the check at create, GET /symbols
 app/alert/              alerts store and API
 app/ui/                 the page at / and /openapi.json
 internal/db/            SQLite open + schema
