@@ -1,0 +1,9 @@
+.env
+*.db
+*.db-wal
+*.db-shm
+/data/
+/bin/
+ai-transcripts/
+.plan/
+.superpowers/

@@ -1,0 +1,226 @@
+# Alert engine: design
+
+Task: [twelvedata/hackathon-backend](https://github.com/twelvedata/hackathon-backend), Dec 12, 2026. Code freeze 19:12 Dubai.
+
+## 1. Goal
+
+Hundreds of traders describe events as rules. The engine watches Twelve Data and notifies each trader **exactly once** per firing, even after `kill -9`.
+
+How we are judged, in order:
+1. Points: a level counts only if it fully passes hidden checks.
+2. Code quality: reliable and correct under load, and **easy to extend**: a new operand, operator or data source is added in one place.
+3. Latency.
+
+## 2. Non-goals and anti-goals
+
+- No message bus, no second service, no multi-node, no shards. One process.
+- No alert senders (webhook, Telegram). The task stores alerts and serves `GET /alerts`.
+- No interface with only one implementation. No "for the future" layers.
+- **Anti-goal:** a level that "partly works". It scores 0. Finish a level fully before starting the next.
+
+## 3. Constraints
+
+- Go. `gin.New()` with an explicit middleware chain. `log/slog`. Run modes are cobra commands; `main.go` has no logic.
+- Layout `app/<domain>/{controller,service,repository,worker}.go`.
+- Standard library first. Tests use `testing` only (no testify, no mock generators).
+- `go test -race`, `gofmt`, `golangci-lint` (default settings) pass clean.
+- Twelve Data: 610 credits per minute for everything; every REST call costs 1 credit.
+- Public HTTPS URL that stays up after 19:12 (the grader keeps testing). Host: Fly.io, one machine, one volume.
+
+## 4. Approaches considered
+
+| | Approach | Verdict |
+|---|---|---|
+| **A** | One Go binary. One engine goroutine owns all stream state. SQLite (WAL) for rules, state and alerts. | **Chosen.** Fewest parts to break under load. Easiest exactly-once (one transaction). Enough for "hundreds of users, thousands of rules". |
+| B | Services on a bus (NATS JetStream + Postgres). | Rejected. No level needs it. Many moving parts, more ways to break, most of the day spent on plumbing. |
+| C | Each rule as an expression (CEL/expr) checked on every tick. | Dropped. Loops every rule on every tick. Our rule schema is a fixed JSON tree anyway. |
+
+## 5. Architecture
+
+```mermaid
+flowchart TB
+  subgraph Sources["Data sources: each emits events, knows nothing else"]
+    WS["market worker: WebSocket ticks"]
+    EV["POST /eval/ticks"]
+    TS["REST /time_series: warm-up candles"]
+  end
+  Sources --> IN["engine input channel (bounded)"]
+  IN --> LOOP["engine loop, one goroutine:<br/>take a batch, apply, commit, ack"]
+  LOOP --> IDX["symbol to rules index"]
+  LOOP --> ST["per symbol: last tick, candles, indicators"]
+  LOOP --> RS["per rule and symbol: last result, previous values, fire_seq"]
+  LOOP --> TX["one SQLite transaction per batch:<br/>alerts + rule_state + symbol_state"]
+  subgraph Daily["Daily path"]
+    DW["daily worker and backtest"] --> REST["Twelve Data REST:<br/>credit limiter, wait on 429"]
+    DW --> EVAL2["same condition package"]
+    DW --> TX2["alerts: INSERT OR IGNORE by alert_id"]
+  end
+  API["gin API: rules, alerts, backtest, eval, openapi.json, UI"] --> LOOP
+  API --> Daily
+```
+
+## 6. Rules: parsing and meaning (decided)
+
+**Parsing.** `condition` is a tree: `{"all": [...]}`, `{"any": [...]}` or `{"left", "op", "right"}`. An operand is an object with exactly one key; the key picks the operand from a registry. Errors name the exact path and the fix, for example:
+`condition.all[1].left: unknown operand "vibes"; use one of: field, indicator, price, value`.
+
+**Rule kind.** A rule is **daily** if any operand is an indicator with interval `1day` or a `field`. Otherwise it is a **stream** rule. A rule that mixes `1day` with intraday intervals is rejected with `400`.
+
+**Operands.**
+- `value`: a constant.
+- `price`: stream rule: price of the latest tick. Daily rule: close of the latest closed daily candle.
+- `indicator`: `{"name", "interval", ...params}`.
+  - Stream intervals: `1min 5min 15min 30min 45min 1h 2h 4h`. Daily: `1day`. Anything else: `400`.
+  - Stream: only `sma ema rsi macd bbands roc`, computed by us (level 4).
+  - Daily: any API indicator; params pass through to the API.
+  - Multi-output indicators take an optional `"output"` (for example `"macd_signal"`). The default is the first value the API returns (`macd`, `upper_band`).
+- `field`: `"<endpoint>.<path>"`, for example `earnings.earnings.0.surprise_prc`. A number in the path is an array index. If the path is missing, every comparison with it is false. Daily rules only.
+
+**Operators.** `gt gte lt lte` compare current values. `crosses_above`: previous `left <= right` and now `left > right`. `crosses_below` is the reverse.
+- Each comparison node keeps its previous `(left, right)` per rule and symbol.
+- With no previous values, a cross is false. So the first tick never crosses.
+- A missing value (indicator not warm yet, missing field) makes the comparison false and clears the previous values.
+
+**Firing.** Per (rule, symbol), keep `last` (bool, starts false).
+- On every evaluation: if `now && !last`, fire. Then set `last = now`.
+- So a rule fires when the condition becomes true, and fires again only after it was false.
+- `triggered_at` is the tick or candle time. `detected_at` is the wall clock when the engine evaluated it.
+
+**When rules are evaluated.**
+- Stream rules: on every tick of their symbol. Indicators change only when a candle closes.
+- Daily rules: on each closed daily candle.
+
+## 7. Extension points: one place each
+
+| To add | Touch only | Why nothing else changes |
+|---|---|---|
+| Operand | 1 file in `app/condition/` + 1 line in the `operands` map | The parser looks up the JSON key. The evaluator calls `Value(env)`. |
+| Operator | 1 entry in the `operators` table | Evaluation goes through the table. Crosses read previous values from the same node state. |
+| Stream indicator | 1 file in `app/indicator/` + 1 line in its registry | Candles call `Add(close)`. Rules only read a number. |
+| Data source | 1 worker that emits `Tick` or `Candle` into the engine (or fetches for the daily path) | The engine only sees events. It never knows the source. |
+
+The registries are not speculative: today they hold 4 operands, 6 operators, 6 indicators and 3 stream sources.
+
+## 8. Stream path (levels 2, 4, 5)
+
+- **One code path.** WebSocket ticks and `/eval/ticks` both become engine events.
+  - The engine reads them from one bounded channel. A full channel blocks the reader, which keeps memory bounded. We never drop ticks, because a dropped tick can mean a missed crossing.
+- **Batches.** The loop blocks for one event, then drains up to 1,000 more without waiting. It applies all of them in order, then commits once. This gives low latency when quiet and high throughput under a flood.
+- **Index.** `map[symbol][]*ruleSlot`. A tick checks only its own symbol's rules (level 5).
+- **Candles.** Per (symbol, interval), built from tick time, never the wall clock.
+  - Buckets are aligned to UTC.
+  - A candle closes when the first tick of a later bucket arrives. Its close goes to that interval's indicators.
+- **Indicators.** One instance per (symbol, interval, name, params), shared by every rule that uses it. Each is incremental: O(1) work per candle.
+  - **Formulas.**
+    - SMA.
+    - EMA, seeded with the SMA of the first n closes.
+    - RSI with Wilder smoothing.
+    - MACD = EMA(fast) − EMA(slow); signal = EMA(signal) of MACD; hist = MACD − signal.
+    - BBands = SMA ± sd × population std dev.
+    - ROC = (close / close n candles ago − 1) × 100.
+  - **Defaults** are the API's: rsi 14, macd 12/26/9, bbands 20/2/SMA.
+  - **Readiness.** An indicator gives no value until it has enough candles (SMA after n, RSI after n+1). Until then the comparison is false.
+  - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. With a 500-candle warm-up the seed's weight drops below 1e-15, so real symbols match the API whatever the seeding.
+  - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, `outputsize` about 500, closed candles only). While warming, candles built from ticks are buffered and replayed after the warm-up candles.
+  - `EVAL:` symbols never call the API. Instead, from their first tick they keep the last 500 closed candles of every supported stream interval. A new indicator replays that history, so it sees the same candles it would have seen had it existed from the start. *(Our call: this is what "handled the same way as WebSocket ticks" means when a rule is added mid-stream.)*
+- **`/eval/ticks`.** The engine first checks every tick in the request: symbols must start with `EVAL:`, and no tick may be before the last tick of its symbol (in the request or in saved state). If any tick fails, the reply is `400` and nothing is applied. Otherwise the engine applies the ticks, commits, and only then replies `200 {"accepted": N}`.
+- **Subscriptions.** The market worker keeps one WebSocket connection.
+  - Creating a stream rule on a new symbol subscribes it at once.
+  - It sends a heartbeat every 10 s. It reconnects with backoff (max 5 s) and resubscribes everything.
+
+## 9. Exactly-once (levels 2, 3)
+
+- **Stream alert ID:** `alert_id = <rule_id>:<symbol>:<fire_seq>`.
+  - `fire_seq` lives in the rule state and goes up by one per firing.
+  - We do not use the tick time as the key: Twelve Data timestamps are in seconds, so a rule can legitimately fire twice in the same second.
+- **One transaction per batch** writes the new alerts, the changed rule states and the changed symbol states together. After a crash, either all of a batch is saved or none of it is. There is no state where an alert exists but the engine thinks the rule has not fired, or the reverse.
+- **Fail-stop.** If a commit fails, the process exits and the restart reloads the last good state. In-memory state never runs ahead of disk.
+- **Daily alert ID:** `alert_id = <rule_id>:<symbol>:<date>`. A daily rule can fire at most once per candle, so the date is a natural key. Live daily evaluation keeps the same per (rule, symbol) state as the stream, and writes the alert and the state in one transaction.
+
+## 10. Restart (level 3)
+
+On start, the engine:
+1. Loads rules, `rule_state` and `symbol_state`.
+2. Builds the index.
+3. Starts HTTP.
+4. Connects the WebSocket and subscribes.
+
+Restored state means an always-true rule stays `last = true` and does not fire again. Rules created right after a restart fire within seconds, because subscribing happens on create.
+
+## 11. Daily path (levels 1, 6, 7, 8)
+
+- **REST client.** All calls go through one credit limiter: 610 per wall-clock minute. On `429`, it waits for the next minute and does not retry right away.
+- **Backtest** (`GET .../backtest?days=N`):
+  - Fetch the daily `time_series` (closed candles only: today's open candle is dropped). Fetch each daily indicator from its API endpoint with the same params, and each `field` endpoint once.
+  - Evaluate day by day in date order. The day before the window only sets the starting state and emits nothing.
+  - A "trading day" is a day that has a daily candle from the API for that symbol.
+- **Live daily alerts** use the same state model as the stream: per (rule, symbol) `last`, previous values and `last_date`, saved in the same transaction as the alert.
+  - **At creation** the rule is evaluated on the last closed candle with `last = false`, like S01 on the stream. So an always-true daily rule fires once, right away, with `triggered_at` = that candle's date. This also shows that daily prices come from the last trading day (level 7). *(Our call.)*
+  - **After that,** the worker evaluates each new closed candle in date order, and catches up on missed days after downtime.
+  - **No full-window replay for live alerts.** A `field` is today's value, so a replay would apply it to past days and could add or drop firings.
+  - **Backtest stays a pure replay,** because the README says a `field` is the same for every day of its window.
+- **Credits.** Cache per (symbol, endpoint, params, day). Fundamentals are refreshed at most once a day.
+
+## 12. Storage (SQLite, WAL, pure-Go driver `modernc.org/sqlite`)
+
+```
+rules        rule_id PK, user_id, name, symbols (json), condition (json), kind, created_at
+alerts       alert_id PK, user_id, rule_id, symbol, triggered_at, detected_at, values (json)
+             index (user_id, detected_at)
+rule_state   (rule_id, symbol) PK, state (json: last, fire_seq, prev values per comparison)
+symbol_state symbol PK, state (json: last tick, open candles, indicator state)
+```
+
+## 13. API
+
+As in the task README:
+- `POST/GET /users/{id}/rules`, `DELETE /users/{id}/rules/{rule_id}`
+- `GET /users/{id}/alerts?since=` (by `detected_at`, oldest first)
+- `GET .../backtest?days=`
+- `POST /eval/ticks` (Bearer token)
+
+Every error is `{"error": "..."}` and says what to fix. `GET /openapi.json` describes every endpoint and the rule schema, for people and AI agents. `GET /healthz` is used by Fly.
+
+Middleware, in order: recover (JSON 500), slog request log, request body limit. Bearer auth on `/eval` only.
+
+## 14. Code layout
+
+```
+main.go                      cmd.Execute(), nothing else
+cmd/root.go, cmd/serve.go    cobra; config from flags and env
+app/rule/                    controller, service (validate, CRUD), repository
+app/alert/                   controller, repository
+app/condition/               parse + evaluate (pure): operand registry, operator table, all/any
+app/indicator/               sma, ema, rsi, macd, bbands, roc (pure, incremental)
+app/engine/                  service (loop, index, candles, firing), repository (state, alerts), controller (/eval/ticks)
+app/market/                  Twelve Data: REST client + credit limiter, WebSocket worker
+app/daily/                   service (backtest, live daily evaluation), worker
+internal/db, internal/web    SQLite open + migrations; gin setup + middleware + JSON errors
+web/                         UI (level 9), embedded
+```
+
+## 15. Testing
+
+- `condition`: table tests for parsing (all `V01`-`V08`, exact error paths) and for meaning (crosses, firing edge, all/any, missing values).
+- `indicator`: values against known API numbers (`evals/public_candles.json`: `sma_20`, `rsi_14`).
+- `engine`: feed eval ticks, check alerts. Restart test: same DB file, new engine, more ticks, no repeats.
+- **Randomized check against a reference:** random rules and random tick streams go through the real engine and through a tiny, obviously-correct reference evaluator (no index, no batching, recompute everything). Alerts must match exactly. Same seed, same run.
+- **Invariants** are checked in code and crash on violation (fail-stop):
+  - tick time never goes back per symbol;
+  - `fire_seq` only grows;
+  - a batch is committed before it is acked.
+- End to end: `evals/run_evals.py` against local and against Fly, plus the `kill -9` check.
+
+## 16. Order of work
+
+L2 stream → L3 restart → L1 daily → L4 stream indicators → L6 fields → L5 load check → L9 UI → L7, L8 if time allows.
+Deploy to Fly in the first hour and keep it live.
+
+## 17. Calls left to the builder
+
+Each is marked as our call in the README:
+- Supported extra intervals.
+- The `output` default for multi-output indicators.
+- Batch size.
+- Warm-up size.
+- Whether `/eval/ticks` accepts equal timestamps (yes: only earlier ones are rejected).
