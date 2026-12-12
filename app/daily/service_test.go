@@ -188,3 +188,19 @@ func mustRule(t *testing.T, raw json.RawMessage) rule.Rule {
 	}
 	return rule.Rule{ID: "r_test", UserID: "u", Symbols: body.Symbols, Parsed: c, Kind: c.Kind}
 }
+
+// One backtest may not drain the shared credit budget.
+func TestBacktestCreditCap(t *testing.T) {
+	svc := NewService(loadFixture(t))
+	symbols := make([]string, 60)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf(`"S%d"`, i)
+	}
+	r := mustRule(t, []byte(`{"name":"x","symbols":[`+strings.Join(symbols, ",")+`],"condition":
+		{"left":{"price":{}},"op":"lt","right":{"indicator":{"name":"sma","interval":"1day","time_period":20}}}}`))
+	_, err := svc.Backtest(context.Background(), r, 30)
+	var verr *ValidationError
+	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "needs 120 API credits") {
+		t.Fatalf("err = %v, want a ValidationError about 120 credits", err)
+	}
+}

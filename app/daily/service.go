@@ -38,8 +38,13 @@ type ValidationError struct{ Reason string }
 
 func (e *ValidationError) Error() string { return e.Reason }
 
-// symbolFetches bounds parallel symbol loads, to spread credit use.
-const symbolFetches = 4
+const (
+	// symbolFetches bounds parallel symbol loads, to spread credit use.
+	symbolFetches = 4
+	// maxBacktestCredits caps one backtest's API calls, so one request
+	// cannot drain the engine's shared budget (600 a minute).
+	maxBacktestCredits = 100
+)
 
 // Service runs rules over daily data.
 type Service struct{ src Source }
@@ -57,6 +62,12 @@ func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, e
 				"backtest needs daily data: interval %s is intraday; use interval %q in the rule's indicators",
 				spec.Interval, condition.DailyInterval)}
 		}
+	}
+	cost := len(r.Symbols) * (1 + len(r.Parsed.Indicators) + len(byEndpoint(r.Parsed.Fields)))
+	if cost > maxBacktestCredits {
+		return nil, &ValidationError{fmt.Sprintf(
+			"this backtest needs %d API credits (symbols × (1 + indicators + fundamentals endpoints)); the limit is %d per request; split the rule into rules with fewer symbols",
+			cost, maxBacktestCredits)}
 	}
 	perSymbol := make([][]Hit, len(r.Symbols))
 	g, ctx := errgroup.WithContext(ctx)

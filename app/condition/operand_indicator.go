@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/bardrop/alert-engine/app/indicator"
 )
 
 // IndicatorSpec names one indicator series.
@@ -43,25 +46,21 @@ func (s IndicatorSpec) label() string {
 	return b.String()
 }
 
-// streamOutputs lists the indicators the engine computes itself on intraday
-// candles, with their outputs (the first is the default, as in the API).
-var streamOutputs = map[string][]string{
-	"sma":    {"sma"},
-	"ema":    {"ema"},
-	"rsi":    {"rsi"},
-	"roc":    {"roc"},
-	"macd":   {"macd", "macd_signal", "macd_hist"},
-	"bbands": {"upper_band", "middle_band", "lower_band"},
-}
+// reservedParams are Twelve Data query params that would change the request
+// itself rather than the indicator.
+var reservedParams = []string{"apikey", "symbol", "interval", "outputsize", "format", "order", "timezone",
+	"start_date", "end_date", "date", "dp", "delimiter", "prepost", "exchange", "mic_code", "country", "type"}
 
-// indicator is {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14}}.
-type indicator struct {
+var paramName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+// indicatorOperand is {"indicator": {"name": "rsi", "interval": "5min", "time_period": 14}}.
+type indicatorOperand struct {
 	spec  IndicatorSpec
 	label string
 }
 
-func (o indicator) Value(env Env) (float64, bool) { return env.Indicator(o.spec) }
-func (o indicator) Label() string                 { return o.label }
+func (o indicatorOperand) Value(env Env) (float64, bool) { return env.Indicator(o.spec) }
+func (o indicatorOperand) Label() string                 { return o.label }
 
 func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) {
 	var obj map[string]json.RawMessage
@@ -82,10 +81,14 @@ func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) 
 		case "output":
 			spec.Output = strings.ToLower(v)
 		default:
+			if !paramName.MatchString(k) || slices.Contains(reservedParams, k) {
+				return nil, invalid(path+"."+k, "reserved or malformed parameter",
+					"use the indicator's own parameters, such as time_period")
+			}
 			spec.Params[k] = v
 		}
 	}
-	if spec.Name == "" {
+	if spec.Name == "" || !paramName.MatchString(spec.Name) {
 		return nil, invalid(path+".name", "missing", `name an indicator, for example "rsi"`)
 	}
 	intervals := "use one of: " + strings.Join(StreamIntervals(), ", ") + ", " + DailyInterval
@@ -96,26 +99,33 @@ func parseIndicator(path string, raw json.RawMessage, u *uses) (Operand, error) 
 		if _, ok := IntervalDuration(spec.Interval); !ok {
 			return nil, invalid(path+".interval", fmt.Sprintf("interval %q is not supported", spec.Interval), intervals)
 		}
-		if _, ok := streamOutputs[spec.Name]; !ok {
+		if !indicator.Supported(spec.Name) {
 			return nil, invalid(path+".name", fmt.Sprintf("indicator %q is not supported on intraday intervals", spec.Name),
-				"use one of: "+strings.Join(slices.Sorted(maps.Keys(streamOutputs)), ", ")+`, or interval "1day" for any API indicator`)
+				"use one of: "+strings.Join(indicator.Names(), ", ")+`, or interval "1day" for any API indicator`)
 		}
 	}
-	if err := checkOutput(path, &spec); err != nil {
-		return nil, err
+	if indicator.Supported(spec.Name) {
+		if err := checkKnown(path, &spec); err != nil {
+			return nil, err
+		}
 	}
 	u.indicator(spec)
-	return indicator{spec: spec, label: spec.label()}, nil
+	return indicatorOperand{spec: spec, label: spec.label()}, nil
 }
 
-// checkOutput fills in and checks the output of an indicator we know, so
-// equal series get equal keys and the daily path knows which API value to
-// read. Other API indicators (1day only) keep what the rule says.
-func checkOutput(path string, spec *IndicatorSpec) error {
-	outputs, ok := streamOutputs[spec.Name]
-	if !ok {
-		return nil
+// checkKnown validates an indicator the engine can compute: the same params
+// and ranges the API takes, checked now so a bad rule fails at creation. It
+// fills in the default output, so equal series get equal keys and the daily
+// path knows which API value to read.
+func checkKnown(path string, spec *IndicatorSpec) error {
+	params := maps.Clone(spec.Params)
+	if spec.Interval == DailyInterval {
+		delete(params, "series_type") // the API computes 1day; any series works there
 	}
+	if _, err := indicator.New(spec.Name, params); err != nil {
+		return invalid(path, err.Error(), "see the indicator parameters in GET /openapi.json")
+	}
+	outputs := indicator.Outputs(spec.Name)
 	if spec.Output == "" {
 		spec.Output = outputs[0]
 	}

@@ -53,6 +53,11 @@ func Supported(name string) bool {
 	return ok
 }
 
+// Names lists the stream indicators, sorted.
+func Names() []string {
+	return slices.Sorted(maps.Keys(registry))
+}
+
 // Outputs lists the outputs of an indicator; the first is the default.
 // It returns nil for an unknown name.
 func Outputs(name string) []string {
