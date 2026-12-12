@@ -12,7 +12,8 @@ import (
 )
 
 // Search finds symbols by how they start, case ignored: the shortest first,
-// so the symbol typed so far leads, and each keeps its own spelling.
+// so the symbol typed so far leads, then its pair in US dollars, and each
+// keeps its own spelling.
 func TestListSearch(t *testing.T) {
 	l := NewList([]string{"ETH/USD", "ETH/BTC", "ETHE", "ETH", "eth", "BETH", "ETHUSDT", "AAPL"})
 	for _, tt := range []struct {
@@ -20,9 +21,9 @@ func TestListSearch(t *testing.T) {
 		limit int
 		want  []string
 	}{
-		{"eth", 10, []string{"ETH", "eth", "ETHE", "ETH/BTC", "ETH/USD", "ETHUSDT"}},
-		{"Eth/", 10, []string{"ETH/BTC", "ETH/USD"}},
-		{"eth", 3, []string{"ETH", "eth", "ETHE"}},
+		{"eth", 10, []string{"ETH", "eth", "ETH/USD", "ETHE", "ETH/BTC", "ETHUSDT"}},
+		{"Eth/", 10, []string{"ETH/USD", "ETH/BTC"}},
+		{"eth", 3, []string{"ETH", "eth", "ETH/USD"}},
 		{"ethusdt", 10, []string{"ETHUSDT"}},
 		{"zzz", 10, []string{}},
 	} {
@@ -73,14 +74,14 @@ func TestSymbolsEndpoint(t *testing.T) {
 	w := get("/symbols?q=eth")
 	var out struct{ Symbols []string }
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	if w.Code != 200 || !slices.Equal(out.Symbols, []string{"ETH/BTC", "ETH/USD"}) {
-		t.Fatalf("?q=eth = %d %s, want 200 with ETH/BTC and ETH/USD", w.Code, w.Body)
+	if w.Code != 200 || !slices.Equal(out.Symbols, []string{"ETH/USD", "ETH/BTC"}) {
+		t.Fatalf("?q=eth = %d %s, want 200 with ETH/USD and ETH/BTC", w.Code, w.Body)
 	}
 	if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "max-age=300") {
 		t.Errorf("Cache-Control = %q, want max-age=300: the list changes once a day", cc)
 	}
-	if w := get("/symbols?q=eth&limit=1"); !strings.Contains(w.Body.String(), `["ETH/BTC"]`) {
-		t.Errorf("limit=1 = %s, want one symbol", w.Body)
+	if w := get("/symbols?q=eth&limit=1"); !strings.Contains(w.Body.String(), `["ETH/USD"]`) {
+		t.Errorf("limit=1 = %s, want only ETH/USD", w.Body)
 	}
 	if w := get("/symbols?q=zzz"); w.Code != 200 || !strings.Contains(w.Body.String(), `"symbols":[]`) {
 		t.Errorf("no match = %d %s, want 200 and an empty list", w.Code, w.Body)
@@ -108,5 +109,28 @@ func TestSymbolsEndpointBeforeTheListLoads(t *testing.T) {
 	w := symbolsAPI(t, &Catalog{})("/symbols?q=eth")
 	if w.Code != 503 || w.Header().Get("Retry-After") != "30" || !strings.Contains(w.Body.String(), "not loaded yet") {
 		t.Fatalf("= %d %v %s, want 503, Retry-After 30 and why", w.Code, w.Header(), w.Body)
+	}
+}
+
+// The pair in US dollars is the one most traders mean: "BTC" gives BTC, then
+// BTC/USD, then the rest as before (shortest first, then A to Z), so BTC/UGX
+// no longer comes first.
+func TestListSearchPutsTheUSDPairRightAfterTheExactMatch(t *testing.T) {
+	l := NewList([]string{"BTC/UGX", "BTC/USD", "BTC/EUR", "BTC/USDT", "BTCS", "BTC", "EUR/GBP", "EUR/USD"})
+	for _, tt := range []struct {
+		q     string
+		limit int
+		want  []string
+	}{
+		{"btc", 10, []string{"BTC", "BTC/USD", "BTCS", "BTC/EUR", "BTC/UGX", "BTC/USDT"}},
+		{"btc", 2, []string{"BTC", "BTC/USD"}},
+		{"BTC/U", 10, []string{"BTC/USD", "BTC/UGX", "BTC/USDT"}},
+		{"btc/e", 10, []string{"BTC/EUR"}},
+		{"eur", 10, []string{"EUR/USD", "EUR/GBP"}},
+		{"btc/usd", 10, []string{"BTC/USD", "BTC/USDT"}},
+	} {
+		if got := l.Search(tt.q, tt.limit); !slices.Equal(got, tt.want) {
+			t.Errorf("Search(%q, %d) = %q, want %q", tt.q, tt.limit, got, tt.want)
+		}
 	}
 }

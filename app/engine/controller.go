@@ -112,6 +112,9 @@ func decodeTick(at string, raw json.RawMessage) (Tick, error) {
 	if json.Unmarshal(t["price"], &price) != nil {
 		return Tick{}, fmt.Errorf("%s.price: must be a number; for example 1.0849", at)
 	}
+	if !goodPrice(price) {
+		return Tick{}, fmt.Errorf("%s.price: must be greater than 0; for example 1.0849", at)
+	}
 	ts, err := parseTimestamp(t["timestamp"])
 	if err != nil {
 		return Tick{}, fmt.Errorf("%s.timestamp: %v; use RFC 3339, for example 2026-12-12T15:00:00.120Z", at, err)

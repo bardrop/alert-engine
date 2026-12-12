@@ -165,7 +165,12 @@ func (e *Engine) LastPrice(symbol string) (price float64, at time.Time, ok bool)
 }
 
 // Live feeds a tick from the market stream. It blocks while the queue is full.
+// A price at 0 or below is a feed glitch: it is dropped with a warning.
 func (e *Engine) Live(t Tick) {
+	if !goodPrice(t.Price) {
+		e.log.Warn("live tick dropped: its price is not above 0", "symbol", t.Symbol, "price", t.Price)
+		return
+	}
 	_ = e.send(context.Background(), liveTick(t))
 }
 

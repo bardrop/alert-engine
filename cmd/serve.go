@@ -73,11 +73,32 @@ func serve(ctx context.Context, cfg config) error {
 	// They share one Key too: a 429 on any budget means the key is out of
 	// credits this minute, so every budget waits for the next one.
 	cache, key := market.NewCache(), market.NewKey()
+	backtestBudget := market.NewLimiter(backtestCredits, key)
+	dailyBudget := market.NewLimiter(dailyCredits, key)
+	newsBudget := market.NewLimiter(newsCredits, key)
+	// A trader waits for a backtest; the daily and news workers refresh in the
+	// background. So once its own budget is spent, a backtest may use what
+	// those two left this minute.
+	backtestBudget.Borrow(dailyBudget, newsBudget)
 	warmUps := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(warmUpCredits, key), nil, log)
-	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(backtestCredits, key), cache, log)
-	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(dailyCredits, key), cache, log)
-	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(newsCredits, key), cache, log)
+	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, backtestBudget, cache, log)
+	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, dailyBudget, cache, log)
+	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, newsBudget, cache, log)
 	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits, key), cache, log)
+	if cfg.APIKey != "" {
+		// A new process does not know what the old one spent this minute:
+		// Twelve Data's own count caps the key until the minute ends, so a
+		// restart does not run into 429s.
+		uctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		used, limit, minute, err := prices.Usage(uctx)
+		cancel()
+		if err != nil {
+			log.Warn("could not read the key's credits this minute; counting from 0", "err", err)
+		} else {
+			key.Preset(minute, used, limit)
+			log.Info("credits the key used this minute", "used", used, "limit", limit)
+		}
+	}
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callbacks close over eng, which is set right after.
@@ -85,6 +106,9 @@ func serve(ctx context.Context, cfg config) error {
 	stream := market.NewStream(cfg.WSURL, cfg.APIKey, func(symbol string, price float64, minute, at time.Time) {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: at, Minute: minute})
 	}, func(symbol, reason string) { eng.FeedStatus(symbol, reason) }, log)
+	// A hard kill can leave a dead connection holding the key's stream slots:
+	// the first connection closes every older one of the key.
+	stream.Sweep()
 	eng = engine.New(conn, stream, warmUps, log)
 	worker := daily.NewWorker(daily.NewService(dailyData), conn, log)
 	newsWorker := news.NewWorker(newsData, conn, log)

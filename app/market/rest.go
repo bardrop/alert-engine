@@ -418,6 +418,28 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, ti
 	}
 }
 
+// Usage asks Twelve Data for the key's credits used in its current minute,
+// ours included, and the plan's credits a minute (/api_usage, 1 credit).
+func (c *Client) Usage(ctx context.Context) (used, limit int, minute time.Time, err error) {
+	body, _, err := c.request(ctx, ctx, "/api_usage", url.Values{})
+	if err != nil {
+		return 0, 0, time.Time{}, err
+	}
+	var r struct {
+		Timestamp string `json:"timestamp"`
+		Used      int    `json:"current_usage"`
+		Limit     int    `json:"plan_limit"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return 0, 0, time.Time{}, fmt.Errorf("twelvedata: /api_usage: %w", err)
+	}
+	at, err := time.Parse(time.DateTime, r.Timestamp)
+	if err != nil {
+		return 0, 0, time.Time{}, fmt.Errorf("twelvedata: /api_usage: timestamp %q: %w", r.Timestamp, err)
+	}
+	return r.Used, r.Limit, at.Truncate(time.Minute), nil
+}
+
 // request sends GET path?q, past the cache, and returns the body of a successful
 // response and the time the request was sent. Each request spends a credit, waited
 // for under ctx; once it is spent, the request runs under sendCtx. After a 429 it

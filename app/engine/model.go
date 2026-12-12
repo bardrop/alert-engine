@@ -26,6 +26,10 @@ type Tick struct {
 	Minute time.Time
 }
 
+// goodPrice is true for a price a market can quote: above 0. A tick at 0 or
+// below is a 400 at /eval/ticks and is dropped from the live feed.
+func goodPrice(p float64) bool { return p > 0 }
+
 // minute is the time that picks the tick's candle.
 func (t Tick) minute() time.Time {
 	if t.Minute.IsZero() {

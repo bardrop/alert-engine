@@ -617,3 +617,18 @@ func TestLateCloseRuleSurvivesRestart(t *testing.T) {
 		t.Fatalf("alerts = %+v, want one with sma 60", as)
 	}
 }
+
+// A live price at 0 or below is a feed glitch, not a price: it is dropped,
+// so it cannot fire a "price below" rule.
+func TestLiveTickAtZeroOrBelowIsDropped(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", `{"name":"lt5","symbols":["XYZ"],"condition":{"left":{"price":{}},"op":"lt","right":{"value":5}}}`)
+	h.live("XYZ", 0, "15:00:00", "15:00:01")
+	h.live("XYZ", -1, "15:00:00", "15:00:02")
+	h.live("XYZ", 3, "15:00:00", "15:00:03")
+	h.sync()
+	as := h.alertsOf("u1")
+	if len(as) != 1 || as[0].Values["price"] != 3.0 {
+		t.Fatalf("alerts = %+v, want one, at price 3: the ticks at 0 and -1 are dropped", as)
+	}
+}

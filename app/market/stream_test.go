@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,36 +201,60 @@ func TestStreamReportsSubscribeStatus(t *testing.T) {
 }
 
 // subscribeServer is a fake price stream. It records the "symbols" of every
-// subscribe, per connection, and sends back what reply returns for it, and
-// what beat returns for a heartbeat (nil beat: no reply). Replies go out from
-// their own goroutine, so a held reply never stops it reading. prices, if
-// set, runs beside each connection, like a feed that keeps sending.
+// subscribe, per connection, and sends back what reply returns for it, what
+// unsub returns for an unsubscribe and what beat returns for a heartbeat (a
+// nil func: no reply). Replies go out from their own goroutine, so a held
+// reply never stops it reading; unsub runs as the unsubscribe is read, so the
+// slots it frees are free before the next message. prices, if set, runs
+// beside each connection, like a feed that keeps sending.
 type subscribeServer struct {
 	reply  func(conn int, symbols string) []string
+	unsub  func(conn int, symbols string) []string
 	beat   func(conn int) []string
 	prices func(ctx context.Context, c *websocket.Conn)
 
-	mu   sync.Mutex
-	subs [][]string
+	mu     sync.Mutex
+	subs   [][]string    // subscribes, per connection
+	events [][]clientEvt // subscribes and unsubscribes in order, per connection
+	lives  []connLife    // when each connection opened and how it closed
+}
+
+// connLife is when a connection opened and how it closed.
+type connLife struct {
+	opened, closed time.Time            // closed: zero while open
+	code           websocket.StatusCode // the client's close code; -1: none
+}
+
+// clientEvt is a subscribe or unsubscribe the server got.
+type clientEvt struct {
+	action, symbols string
+	at              time.Time
 }
 
 func (f *subscribeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The number is taken before the handshake: a client that dials one
+	// connection after another gets them numbered in order.
+	f.mu.Lock()
+	conn := len(f.subs)
+	f.subs = append(f.subs, []string{})
+	f.events = append(f.events, nil)
+	f.lives = append(f.lives, connLife{opened: time.Now(), code: -1})
+	f.mu.Unlock()
 	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer func() { _ = c.CloseNow() }()
 	ctx := r.Context()
-	f.mu.Lock()
-	conn := len(f.subs)
-	f.subs = append(f.subs, []string{})
-	f.mu.Unlock()
 	if f.prices != nil {
 		go f.prices(ctx, c)
 	}
 	for {
 		_, data, err := c.Read(ctx)
 		if err != nil {
+			f.mu.Lock()
+			f.lives[conn].closed, f.lives[conn].code = time.Now(), websocket.CloseStatus(err)
+			f.mu.Unlock()
 			return
 		}
 		var m struct {
@@ -241,16 +266,45 @@ func (f *subscribeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(data, &m) != nil {
 			continue
 		}
+		if m.Action == "subscribe" || m.Action == "unsubscribe" {
+			f.mu.Lock()
+			f.events[conn] = append(f.events[conn], clientEvt{m.Action, m.Params.Symbols, time.Now()})
+			f.mu.Unlock()
+		}
 		switch {
 		case m.Action == "subscribe":
 			f.mu.Lock()
 			f.subs[conn] = append(f.subs[conn], m.Params.Symbols)
 			f.mu.Unlock()
 			go func(symbols string) { writeAll(ctx, c, f.reply(conn, symbols)) }(m.Params.Symbols)
+		case m.Action == "unsubscribe" && f.unsub != nil:
+			out := f.unsub(conn, m.Params.Symbols)
+			go writeAll(ctx, c, out)
 		case m.Action == "heartbeat" && f.beat != nil:
 			go func() { writeAll(ctx, c, f.beat(conn)) }()
 		}
 	}
+}
+
+// sent returns the subscribes and unsubscribes of each connection so far, as
+// "action symbols".
+func (f *subscribeServer) sent() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]string, len(f.events))
+	for i, evs := range f.events {
+		for _, e := range evs {
+			out[i] = append(out[i], e.action+" "+e.symbols)
+		}
+	}
+	return out
+}
+
+// life returns when each connection opened and how it closed, so far.
+func (f *subscribeServer) life() []connLife {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.lives)
 }
 
 // got returns the subscribes of each connection so far.
@@ -474,5 +528,282 @@ func TestStreamUnsubscribeDropsSymbolsOnReconnect(t *testing.T) {
 	waitFor(t, "a reconnect", func() bool { g := fake.got(); return len(g) >= 2 && len(g[1]) >= 1 })
 	if g := fake.got(); g[0][0] != "A,B" || g[1][0] != "B" {
 		t.Fatalf("subscribes per connection = %q, want [[A,B] [B]]", g)
+	}
+}
+
+// cappedFeed takes at most limit symbols, like a Twelve Data plan's stream
+// slots: it refuses the rest, and an unsubscribe frees their slots. Twelve
+// Data counts slots per key; the engine holds one connection, so here each
+// connection starts empty, as after the old one closed. It sends no reply to
+// an unsubscribe: the stream ignores Twelve Data's unsubscribe-status.
+type cappedFeed struct {
+	limit int
+
+	mu   sync.Mutex
+	held map[int]map[string]bool // symbols held, per connection
+}
+
+func (c *cappedFeed) subscribe(conn int, symbols string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held == nil {
+		c.held = map[int]map[string]bool{}
+	}
+	if c.held[conn] == nil {
+		c.held[conn] = map[string]bool{}
+	}
+	h := c.held[conn]
+	var took, refused []string
+	for _, s := range strings.Split(symbols, ",") {
+		if h[s] || len(h) < c.limit {
+			h[s] = true
+			took = append(took, fmt.Sprintf(`{"symbol":%q}`, s))
+		} else {
+			refused = append(refused, fmt.Sprintf(`{"symbol":%q}`, s))
+		}
+	}
+	status := "ok"
+	switch {
+	case len(took) == 0:
+		status = "error"
+	case len(refused) > 0:
+		status = "warning"
+	}
+	return []string{fmt.Sprintf(`{"event":"subscribe-status","status":%q,"success":[%s],"fails":[%s]}`,
+		status, strings.Join(took, ","), strings.Join(refused, ","))}
+}
+
+func (c *cappedFeed) unsubscribe(conn int, symbols string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range strings.Split(symbols, ",") {
+		delete(c.held[conn], s)
+	}
+	return nil
+}
+
+// statusLog keeps the latest reason onStatus gave each symbol ("" = taken).
+type statusLog struct {
+	mu     sync.Mutex
+	latest map[string]string
+}
+
+func (l *statusLog) onStatus(symbol, reason string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.latest == nil {
+		l.latest = map[string]string{}
+	}
+	l.latest[symbol] = reason
+}
+
+func (l *statusLog) is(symbol string, taken bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	reason, ok := l.latest[symbol]
+	return ok && (reason == "") == taken
+}
+
+// A symbol no rule uses any more is unsubscribed on the live connection, so
+// its stream credit is free at once, not only after a reconnect.
+func TestStreamUnsubscribeTellsTwelveData(t *testing.T) {
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} }}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.eventGap = 10 * time.Millisecond
+	s.Subscribe("A", "B")
+	startStream(t, srv, s)
+	waitFor(t, "the first subscribe", func() bool { g := fake.got(); return len(g) == 1 && len(g[0]) == 1 })
+	s.Unsubscribe("A")
+	waitFor(t, "an unsubscribe", func() bool { e := fake.sent(); return len(e[0]) >= 2 })
+	if e := fake.sent(); len(e) != 1 || !slices.Equal(e[0], []string{"subscribe A,B", "unsubscribe A"}) {
+		t.Fatalf("events per connection = %q, want [[subscribe A,B, unsubscribe A]] on one connection", e)
+	}
+}
+
+// When the plan's stream credits are used up, the feed refuses symbols. Once
+// an unsubscribe frees slots, the refused symbols that rules still use are
+// asked for again on the same connection, without waiting for a reconnect.
+func TestStreamAsksRefusedSymbolsAgainWhenSlotsFree(t *testing.T) {
+	feed := &cappedFeed{limit: 2}
+	fake := &subscribeServer{reply: feed.subscribe, unsub: feed.unsubscribe}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap = 10 * time.Millisecond
+	s.Subscribe("A", "B", "C")
+	startStream(t, srv, s)
+	waitFor(t, "C refused", func() bool { return st.is("C", false) })
+	s.Unsubscribe("A")
+	waitFor(t, "C taken", func() bool { return st.is("C", true) })
+	if e := fake.sent(); len(e) != 1 || !slices.Equal(e[0], []string{"subscribe A,B,C", "unsubscribe A", "subscribe C"}) {
+		t.Fatalf("events per connection = %q, want [[subscribe A,B,C, unsubscribe A, subscribe C]]", e)
+	}
+}
+
+// Twelve Data takes a subscribe's symbols in order, up to the plan's limit. A
+// reconnect therefore lists the symbols the last connection had first, then
+// new ones, then refused ones, so a symbol that streams keeps streaming.
+func TestStreamReconnectKeepsTakenSymbolsFirst(t *testing.T) {
+	feed := &cappedFeed{limit: 2}
+	fake := &subscribeServer{reply: feed.subscribe}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap = 10 * time.Millisecond
+	s.readTimeout = 500 * time.Millisecond // silent after the replies: reconnects
+	s.Subscribe("C", "D")
+	startStream(t, srv, s)
+	waitFor(t, "C and D taken", func() bool { return st.is("C", true) && st.is("D", true) })
+	s.Subscribe("A")
+	waitFor(t, "a reconnect", func() bool { g := fake.got(); return len(g) >= 2 && len(g[1]) >= 1 })
+	if g := fake.got(); g[1][0] != "C,D,A" {
+		t.Fatalf("subscribes per connection = %q, want the reconnect to list C,D,A", g)
+	}
+}
+
+// Subscribes and unsubscribes are client events, and Twelve Data takes at
+// most 100 a minute: they are sent at least eventGap apart, whatever comes in.
+func TestStreamSpacesItsEvents(t *testing.T) {
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} }}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.eventGap = 300 * time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "the first subscribe", func() bool { g := fake.got(); return len(g) == 1 && len(g[0]) == 1 })
+	s.Subscribe("B")
+	waitFor(t, "the second subscribe", func() bool { return len(fake.got()[0]) == 2 })
+	fake.mu.Lock()
+	gap := fake.events[0][1].at.Sub(fake.events[0][0].at)
+	fake.mu.Unlock()
+	if gap < 250*time.Millisecond {
+		t.Fatalf("gap between events = %v, want at least the 300ms eventGap", gap)
+	}
+}
+
+// Each event counts toward Twelve Data's 100 a minute, so none goes out that
+// is not needed. A symbol dropped while Twelve Data refused it, or while its
+// subscribe waited for a reply that refused it, holds no slot: no
+// unsubscribe. A symbol dropped and added back before its unsubscribe goes
+// out keeps its slot: neither event goes out.
+func TestStreamSendsNoEventItDoesNotNeed(t *testing.T) {
+	release := make(chan struct{})
+	feed := &cappedFeed{limit: 1}
+	fake := &subscribeServer{
+		reply: func(conn int, symbols string) []string { <-release; return feed.subscribe(conn, symbols) },
+		unsub: feed.unsubscribe,
+	}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap = 500 * time.Millisecond
+	s.Subscribe("A", "B")
+	startStream(t, srv, s)
+	waitFor(t, "the first subscribe", func() bool { g := fake.got(); return len(g) == 1 && len(g[0]) == 1 })
+	s.Unsubscribe("B") // while its subscribe waits for the reply
+	close(release)
+	waitFor(t, "A taken and B refused", func() bool { return st.is("A", true) && st.is("B", false) })
+	s.Subscribe("C")
+	waitFor(t, "C refused", func() bool { return st.is("C", false) })
+	s.Unsubscribe("C") // refused: it holds no slot
+	s.Unsubscribe("A")
+	s.Subscribe("A") // back before its unsubscribe went out
+	time.Sleep(3 * s.eventGap)
+	if e := fake.sent(); len(e) != 1 || !slices.Equal(e[0], []string{"subscribe A,B", "subscribe C"}) {
+		t.Fatalf("events per connection = %q, want [[subscribe A,B, subscribe C]]", e)
+	}
+}
+
+// A hard kill leaves a dead connection that keeps holding the key's stream
+// slots. Twelve Data keeps at most 3 connections per key and closes the
+// oldest when a 4th opens. So before its first connection a swept stream
+// opens 2 more, and closes them with a normal close once its own is open:
+// every older connection of the key is closed. A reconnect opens one.
+func TestStreamSweepsOlderConnectionsAtStart(t *testing.T) {
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string { return []string{subscribeOK(symbols)} }}
+	srv := httptest.NewServer(fake)
+	s := NewStream(wsURL(srv), "KEY", nil, nil, slog.New(slog.DiscardHandler))
+	s.readTimeout = 300 * time.Millisecond // silent after the reply: reconnects
+	s.Sweep()
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "a reconnect", func() bool { g := fake.got(); return len(g) >= 4 && len(g[3]) >= 1 })
+	if g := fake.got(); len(g[0]) != 0 || len(g[1]) != 0 || len(g[2]) == 0 || g[2][0] != "A" || g[3][0] != "A" {
+		t.Fatalf("subscribes per connection = %q, want [[] [] [A] [A]]: 2 sweep connections, then one per session", g)
+	}
+	life := fake.life()
+	for i := range 2 {
+		if life[i].code != websocket.StatusNormalClosure || life[i].closed.Before(life[2].opened) {
+			t.Fatalf("sweep connection %d closed at %v with %v, want a normal close after the stream's own opened at %v",
+				i, life[i].closed, life[i].code, life[2].opened)
+		}
+	}
+}
+
+// Twelve Data frees a closed connection's slots a few seconds later, so a
+// symbol refused on the first connection after a sweep is asked again on
+// it, once, sweepSettle later.
+func TestStreamAsksRefusedSymbolsAgainAfterASweep(t *testing.T) {
+	var asked atomic.Int32
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string {
+		if symbols == "A,B" && asked.Add(1) == 1 { // the old connection's slots are not free yet
+			return []string{`{"event":"subscribe-status","status":"warning","success":[{"symbol":"A"}],"fails":[{"symbol":"B"}]}`}
+		}
+		return []string{subscribeOK(symbols)}
+	}}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	s := NewStream(wsURL(srv), "KEY", nil, st.onStatus, slog.New(slog.DiscardHandler))
+	s.eventGap, s.sweepSettle = 10*time.Millisecond, 200*time.Millisecond
+	s.Sweep()
+	s.Subscribe("A", "B")
+	startStream(t, srv, s)
+	waitFor(t, "B refused", func() bool { return st.is("B", false) })
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	if g := fake.got(); len(g) != 3 || !slices.Equal(g[2], []string{"A,B", "B"}) {
+		t.Fatalf("subscribes per connection = %q, want [[] [] [A,B B]]: B asked again on the same connection", g)
+	}
+}
+
+// Twelve Data lists a symbol the connection already holds in fails when a
+// subscribe names it again (measured on 2026-12-12: ZEC/USD kept streaming).
+// That is no refusal: the symbol stays taken, its rules get no refused
+// problem, and it is not asked for again when a slot frees.
+func TestStreamKeepsATakenSymbolThatALaterReplyListsInFails(t *testing.T) {
+	fake := &subscribeServer{reply: func(_ int, symbols string) []string {
+		if symbols == "B" {
+			return []string{`{"event":"subscribe-status","status":"warning","success":[{"symbol":"B"}],"fails":[{"symbol":"A"}]}`}
+		}
+		return []string{subscribeOK(symbols)}
+	}}
+	srv := httptest.NewServer(fake)
+	var st statusLog
+	var mu sync.Mutex
+	refusedA := false
+	s := NewStream(wsURL(srv), "KEY", nil, func(symbol, reason string) {
+		st.onStatus(symbol, reason)
+		if symbol == "A" && reason != "" {
+			mu.Lock()
+			refusedA = true
+			mu.Unlock()
+		}
+	}, slog.New(slog.DiscardHandler))
+	s.eventGap = 10 * time.Millisecond
+	s.Subscribe("A")
+	startStream(t, srv, s)
+	waitFor(t, "A taken", func() bool { return st.is("A", true) })
+	s.Subscribe("B")
+	waitFor(t, "B taken", func() bool { return st.is("B", true) })
+	s.Unsubscribe("B") // frees a slot: only refused symbols are asked again
+	waitFor(t, "the unsubscribe", func() bool { return len(fake.sent()[0]) >= 3 })
+	time.Sleep(10 * s.eventGap)
+	if e := fake.sent(); len(e) != 1 || !slices.Equal(e[0], []string{"subscribe A", "subscribe B", "unsubscribe B"}) {
+		t.Fatalf("events per connection = %q, want [[subscribe A, subscribe B, unsubscribe B]]: A is held, not asked again", e)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if refusedA {
+		t.Fatal("A got a refused problem, want none: the connection holds it")
 	}
 }

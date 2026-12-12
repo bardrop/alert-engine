@@ -130,10 +130,12 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
     - A failed fetch is tried again after 30 s, the wait doubling up to 10 min, 8 tries at most. A refused fetch (a 4xx but 429) is not tried again. Meanwhile the indicators warm from live candles.
     - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped, so it cannot close later with an old price.
   - `EVAL:` symbols never call the API. Instead, from their first tick they keep the last 1,599 closed candles of every supported stream interval. A new indicator replays that history, so it sees the same candles it would have seen had it existed from the start. *(Our call: this is what "handled the same way as WebSocket ticks" means when a rule is added mid-stream.)*
-- **`/eval/ticks`.** The engine first checks every tick in the request: symbols must start with `EVAL:`, and no tick may be before the last tick of its symbol (in the request or in saved state). If any tick fails, the reply is `400` and nothing is applied. Otherwise the engine applies the ticks, commits, and only then replies `200 {"accepted": N}`.
+- **`/eval/ticks`.** The engine first checks every tick in the request: symbols must start with `EVAL:`, prices must be above 0, and no tick may be before the last tick of its symbol (in the request or in saved state). If any tick fails, the reply is `400` and nothing is applied. Otherwise the engine applies the ticks, commits, and only then replies `200 {"accepted": N}`.
 - **Subscriptions.** The market worker keeps one WebSocket connection.
-  - Creating a stream rule on a new symbol subscribes it at once.
-  - It sends a heartbeat every 10 s. It reconnects with backoff (max 5 s) and resubscribes everything.
+  - Creating a stream rule on a new symbol subscribes it at once. Deleting the last rule on a symbol unsubscribes it at once, which frees its stream slot; then the symbols the feed refused are asked for again.
+  - Subscribes and unsubscribes go one at a time, at least 1 s apart: Twelve Data takes at most 100 client events a minute.
+  - It sends a heartbeat every 10 s. It reconnects with backoff (max 5 s) and resubscribes everything, the symbols the last connection had first: the feed takes a subscribe's symbols in order, up to the plan's limit.
+  - At process start it first closes every older connection of the key: a hard kill leaves a dead one that holds stream slots for half an hour or more. Twelve Data keeps at most 3 connections per key and closes the oldest when a 4th opens, so the worker opens 2 extra connections, then its own, then closes the 2. Symbols refused right after are asked again 5 s later, when the old slots are free.
 
 ## 9. Exactly-once (levels 2, 3)
 
@@ -157,7 +159,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
 
 ## 11. Daily path (levels 1, 6, 7, 8)
 
-- **REST client.** Every call goes through a credit limiter per wall-clock minute. Each user of the API has its own: stream warm-ups, the daily worker, backtests and the news worker 140 a minute each, prices for the page 40 (600 of 610, 10 spare), so none can starve another. The budgets are named constants in `cmd/serve.go`. On `429`, every budget waits for the next minute, as the credits belong to the whole key (the limiters share a `market.Key`), and the client does not retry right away.
+- **REST client.** Every call goes through a credit limiter per wall-clock minute. Each user of the API has its own: stream warm-ups, the daily worker, backtests and the news worker 140 a minute each, prices for the page 40 (600 of 610, 10 spare), so none can starve another. The budgets are named constants in `cmd/serve.go`. On `429`, every budget waits for the next minute, as the credits belong to the whole key (the limiters share a `market.Key`), and the client does not retry right away. A backtest has a trader waiting, so once its own budget is spent it may use what the daily and news budgets left that minute. At start, Twelve Data's own count of the minute (`/api_usage`) is set on the key, so a restart does not spend past the plan in the minute the old process left.
 - **One cache, shared calls.** All clients but the warm-ups share one `market.Cache`, so no answer is paid for twice. Each still spends from its own limiter.
   - A reply is reused for 10 minutes (`market.CacheTTL`), whichever client fetched it. Keys are path and query, never the API key, so they are safe to log.
   - A request in flight is shared, and a caller that leaves fails only itself. The request waits for a credit only while someone waits for it: if all callers leave before that, it stops and spends nothing, so asking and leaving at once cannot drain a budget, and a later caller starts a new request. Once its credit is spent, it finishes and fills the cache even if all have left. A caller that has already left starts no request.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -862,4 +863,30 @@ func at(rfc3339 string) time.Time {
 		panic(err)
 	}
 	return t
+}
+
+// Usage reads Twelve Data's own count of the key's credits in its current
+// minute, and the plan's credits a minute.
+func TestClientUsage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var path, key string
+		c := newTestClient(t, 10, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path, key = r.URL.Path, r.URL.Query().Get("apikey")
+			_, _ = io.WriteString(w, `{"timestamp":"2026-12-13 10:00:14","current_usage":123,"plan_limit":610}`)
+		}))
+		used, limit, minute, err := c.Usage(t.Context())
+		if err != nil || used != 123 || limit != 610 || !minute.Equal(time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)) {
+			t.Fatalf("Usage = %d, %d, %v, %v; want 123, 610, 2026-12-13 10:00 UTC", used, limit, minute, err)
+		}
+		if path != "/api_usage" || key != testKey {
+			t.Fatalf("request = %s with key %q, want /api_usage with the API key", path, key)
+		}
+
+		bad := newTestClient(t, 10, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"code":401,"message":"**apikey** parameter is incorrect","status":"error"}`)
+		}))
+		if _, _, _, err := bad.Usage(t.Context()); err == nil || !strings.Contains(err.Error(), "apikey") {
+			t.Fatalf("Usage on an error = %v, want the API's message", err)
+		}
+	})
 }

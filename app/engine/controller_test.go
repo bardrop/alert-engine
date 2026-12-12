@@ -102,3 +102,24 @@ func TestEvalTicksRejectsUnknownFields(t *testing.T) {
 		t.Fatalf("alerts after the 400s = %d, want 0: a 400 applies nothing", n)
 	}
 }
+
+// A market price is above 0. A tick at 0 or below is a 400 that names it,
+// and the request applies nothing, not even the good tick before it.
+func TestEvalTicksRejectsPricesNotAboveZero(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", gtZero)
+	r := web.NewRouter(slog.New(slog.DiscardHandler))
+	NewController(h.eng).Register(r.Group("/eval"))
+
+	want := "ticks[1].price: must be greater than 0; for example 1.0849"
+	for _, price := range []string{"0", "-0", "-1.5"} {
+		body := `{"ticks":[{"symbol":"EVAL:A","price":1,"timestamp":"2026-12-12T15:00:00Z"},
+			{"symbol":"EVAL:A","price":` + price + `,"timestamp":"2026-12-12T15:00:01Z"}]}`
+		if code, out := postTo(r, "/eval/ticks", body); code != 400 || out["error"] != want {
+			t.Errorf("price %s:\n got %d %q\nwant 400 %q", price, code, out["error"], want)
+		}
+	}
+	if n := len(h.alertsOf("u1")); n != 0 {
+		t.Fatalf("alerts after the 400s = %d, want 0: a 400 applies nothing", n)
+	}
+}

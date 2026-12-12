@@ -110,3 +110,78 @@ func TestSpentStopsEveryLimiterOfTheKey(t *testing.T) {
 		take(t, a, "2000-01-01T00:01:00Z")
 	})
 }
+
+// A budget that is spent for the minute may use what its lenders left this
+// minute, as backtests do with the daily and news budgets; a lender then has
+// that much less for itself.
+func TestLimiterBorrowsWhatLendersLeave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		key := NewKey()
+		lender := NewLimiter(2, key)
+		l := NewLimiter(1, key)
+		l.Borrow(lender)
+		for range 3 { // 1 of its own, then the lender's 2
+			take(t, l, "2000-01-01T00:00:10Z")
+		}
+		take(t, l, "2000-01-01T00:01:00Z")
+		take(t, lender, "2000-01-01T00:01:00Z")
+		take(t, lender, "2000-01-01T00:01:00Z")
+		take(t, lender, "2000-01-01T00:02:00Z") // its own budget only: it borrows from no one
+	})
+}
+
+// A new process does not know what the old one spent this minute. Twelve
+// Data's own count, preset on the key, caps every budget of the key for the
+// rest of that minute; the next minute is full again.
+func TestKeyPresetCapsTheMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		key := NewKey()
+		a, b := NewLimiter(5, key), NewLimiter(5, key)
+		key.Preset(at("2000-01-01T00:00:00Z"), 7, 10) // 3 left this minute
+		take(t, a, "2000-01-01T00:00:10Z")
+		take(t, b, "2000-01-01T00:00:10Z")
+		take(t, a, "2000-01-01T00:00:10Z")
+		take(t, b, "2000-01-01T00:01:00Z")
+		for range 5 {
+			take(t, a, "2000-01-01T00:01:00Z")
+		}
+	})
+}
+
+// A count for another minute says nothing about this one.
+func TestKeyPresetForAnotherMinuteIsIgnored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		key := NewKey()
+		l := NewLimiter(5, key)
+		key.Preset(at("1999-12-31T23:59:00Z"), 10, 10)
+		for range 5 {
+			take(t, l, "2000-01-01T00:00:10Z")
+		}
+	})
+}
+
+// A Take that finds its budget spent waits, and spends none of the key's
+// credits meanwhile: the other budgets keep all of the key's minute.
+func TestKeyCountsOnlyCreditsSpent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil("2000-01-01T00:00:10Z")
+		key := NewKey()
+		key.Preset(at("2000-01-01T00:00:00Z"), 0, 3)
+		a, b := NewLimiter(1, key), NewLimiter(5, key)
+		take(t, a, "2000-01-01T00:00:10Z")
+		waited := make(chan time.Time)
+		go func() { // a's budget is spent: it waits for the next minute
+			_ = a.Take(t.Context())
+			waited <- time.Now()
+		}()
+		synctest.Wait()
+		take(t, b, "2000-01-01T00:00:10Z")
+		take(t, b, "2000-01-01T00:00:10Z") // the key's 3rd credit: the waiting Take spent none
+		if got := <-waited; !got.Equal(at("2000-01-01T00:01:00Z")) {
+			t.Fatalf("the waiting Take returned at %v, want 00:01:00", got.UTC())
+		}
+	})
+}
