@@ -189,6 +189,23 @@ func TestSharedAskHasItsOwnTimeLimit(t *testing.T) {
 	})
 }
 
+// A caller that has already left starts no ask: it would spend a credit for
+// no one.
+func TestGoneCallerStartsNoAsk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := &fakeSource{prices: map[string]float64{"AAPL": 338.45}}
+		s := NewService(fakeLive{}, src)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		s.Quotes(ctx, []string{"AAPL"})
+		synctest.Wait() // an ask, if one started, has run
+		if asked := src.asked(); len(asked) != 0 {
+			t.Errorf("asked the API for %v, want no call", asked)
+		}
+	})
+}
+
 func TestSlowAPIDoesNotHoldThePage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
