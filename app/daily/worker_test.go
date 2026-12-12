@@ -110,6 +110,23 @@ const earningsBeat = `{"left":{"field":"earnings.earnings.0.surprise_prc"},"op":
 
 const priceAbove0 = `{"left":{"price":{}},"op":"gt","right":{"value":0}}`
 
+const rsiAbove = `{"left":{"indicator":{"name":"rsi","interval":"1day","time_period":14}},"op":"gt","right":{"value":%d}}`
+
+// failingSource fails the calls for one indicator name with err, as the API
+// would; with err nil it passes them on.
+type failingSource struct {
+	Source
+	name string
+	err  error
+}
+
+func (f *failingSource) Indicator(ctx context.Context, symbol, name, interval string, params map[string]string, n int) ([]market.Point, error) {
+	if name == f.name && f.err != nil {
+		return nil, f.err
+	}
+	return f.Source.Indicator(ctx, symbol, name, interval, params, n)
+}
+
 func TestWorkerFiresOnceOnTheLastClosedCandle(t *testing.T) {
 	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
 	r := h.create("d", priceAbove0)
@@ -170,7 +187,6 @@ func TestWorkerRestartDoesNotRepeat(t *testing.T) {
 
 func TestWorkerFetchesEachSymbolOnceForAllRules(t *testing.T) {
 	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
-	const rsiAbove = `{"left":{"indicator":{"name":"rsi","interval":"1day","time_period":14}},"op":"gt","right":{"value":%d}}`
 	h.create("a", fmt.Sprintf(rsiAbove, 0))
 	h.pass()
 	h.create("b", fmt.Sprintf(rsiAbove, 10))
@@ -191,6 +207,56 @@ func TestWorkerFetchesEachSymbolOnceForAllRules(t *testing.T) {
 	}
 	if n := len(h.alerts()); n != 2 {
 		t.Fatalf("alerts = %d, want still 2: no new candle", n)
+	}
+}
+
+// An indicator the API refuses, such as an unknown name, leaves only the
+// rules that read it without data: the symbol's other rules still fire, and
+// the refused indicator is not asked for again on every pass.
+func TestWorkerRefusedIndicatorMutesOnlyItsRules(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	h.src.Source = &failingSource{Source: h.src.Source, name: "vibes", err: &market.APIError{Code: 400, Message: "invalid indicator"}}
+	h.create("bad", `{"left":{"indicator":{"name":"vibes","interval":"1day"}},"op":"gt","right":{"value":0}}`)
+	good := h.create("good", fmt.Sprintf(rsiAbove, 0))
+	h.pass()
+	h.pass()
+	as := h.alerts()
+	if len(as) != 1 || as[0].ID != good.ID+":AAPL:2026-12-11" {
+		t.Fatalf("alerts = %+v, want only the good rule's, on 2026-12-11", as)
+	}
+	want := map[string]int{"time_series": 1, "vibes": 1, "rsi": 1, "earnings": 1}
+	if !maps.Equal(h.src.calls, want) {
+		t.Fatalf("API calls = %v, want %v: a refused indicator counts as held", h.src.calls, want)
+	}
+}
+
+// A 429 or a server error is not a refusal: the load fails, and the next
+// pass fetches again, so no rule misses its candle.
+func TestWorkerRetriesAfterATransientError(t *testing.T) {
+	tests := []struct {
+		name  string
+		fails string // the indicator or endpoint that fails
+		err   error
+	}{
+		{"indicator 500", "rsi", &market.APIError{Code: 500, Message: "internal error"}},
+		{"indicator 429", "rsi", &market.APIError{Code: 429, Message: "out of credits"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+			f := &failingSource{Source: h.src.Source, name: tt.fails, err: tt.err}
+			h.src.Source = f
+			r := h.create("d", fmt.Sprintf(rsiAbove, 0))
+			h.pass()
+			if n := len(h.alerts()); n != 0 {
+				t.Fatalf("alerts = %d, want 0 while the API fails", n)
+			}
+			f.err = nil
+			h.pass()
+			if as := h.alerts(); len(as) != 1 || as[0].ID != r.ID+":AAPL:2026-12-11" {
+				t.Fatalf("alerts = %+v, want the 2026-12-11 candle once the API answers", as)
+			}
+		})
 	}
 }
 

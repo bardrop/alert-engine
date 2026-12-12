@@ -202,6 +202,9 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 			}
 			return
 		}
+		for _, err := range d.refused {
+			w.log.Warn("daily indicator refused: its rules see no data", "symbol", symbol, "error", err)
+		}
 		e.data, e.fetched, e.due = d, now, nextClose(d, now)
 	}
 	var updates []rule.StateUpdate

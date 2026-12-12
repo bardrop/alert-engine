@@ -147,6 +147,18 @@ func TestBacktestRejectsNews(t *testing.T) {
 	}
 }
 
+// A backtest reports an indicator the API refuses, so the endpoint can say
+// what to fix, instead of replaying without it.
+func TestBacktestReportsARefusedIndicator(t *testing.T) {
+	refusal := &market.APIError{Code: 400, Message: "invalid indicator"}
+	svc := NewService(&failingSource{Source: loadFixture(t), name: "vibes", err: refusal})
+	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"vibes","interval":"1day"}},"op":"gt","right":{"value":0}}}`))
+	_, err := svc.Backtest(context.Background(), r, 30)
+	if apiErr, ok := errors.AsType[*market.APIError](err); !ok || apiErr.Code != 400 {
+		t.Fatalf("err = %v, want the API's 400", err)
+	}
+}
+
 func TestBacktestHitValues(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`))
