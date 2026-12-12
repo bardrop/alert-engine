@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -94,9 +96,24 @@ func (s *Service) Create(ctx context.Context, userID string, body []byte) (Rule,
 // example ends the error texts of a body that can't be read.
 const example = `send {"name": "...", "symbols": ["EUR/USD"], "condition": {...}}`
 
+// bodyKeys are the keys of a create body.
+var bodyKeys = []string{"name", "symbols", "condition"}
+
 // decode reads a create body: one JSON object with no fields beyond
-// createRequest's, so a misspelt field is refused rather than ignored.
+// createRequest's, so a misspelt field is refused rather than ignored. A key
+// in another case is refused too, as encoding/json would take "Name" for
+// "name" without a word.
 func decode(body []byte) (createRequest, error) {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(body, &keys) == nil { // not one object: the decoder below says why
+		for _, k := range slices.Sorted(maps.Keys(keys)) {
+			for _, want := range bodyKeys {
+				if k != want && strings.EqualFold(k, want) {
+					return createRequest{}, &ValidationError{fmt.Sprintf("unknown field %q; keys are lowercase: send %q", k, want)}
+				}
+			}
+		}
+	}
 	var req createRequest
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
