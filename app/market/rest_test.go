@@ -101,8 +101,8 @@ func TestIndicator(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []Point{
-			{Datetime: "2026-12-12 07:00:00", Values: map[string]float64{"macd": 120.55809, "macd_signal": 9.030587, "macd_hist": 111.5275}},
-			{Datetime: "2026-12-12 08:00:00", Values: map[string]float64{"macd": 133.94374, "macd_signal": 34.013217, "macd_hist": 99.93052}},
+			{Datetime: "2026-12-12 07:00:00", Values: map[string]float64{"macd": 120.55809, "macd_signal": 9.030587, "macd_hist": 111.5275}, First: "macd"},
+			{Datetime: "2026-12-12 08:00:00", Values: map[string]float64{"macd": 133.94374, "macd_signal": 34.013217, "macd_hist": 99.93052}, First: "macd"},
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got  %v\nwant %v", got, want)
@@ -111,6 +111,28 @@ func TestIndicator(t *testing.T) {
 			"symbol": {"BTC/USD"}, "interval": {"1h"}, "outputsize": {"4"}, "apikey": {testKey},
 			"fast_period": {"12"}, "slow_period": {"26"}, "signal_period": {"9"},
 		})
+	})
+}
+
+// A rule without "output" reads the indicator's first line, so each point
+// names it, in the order the API sent the lines: stoch sends slow_k, then
+// slow_d, and neither is named like the indicator.
+func TestIndicatorFirstLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		c := newTestClient(t, 10, &fakeAPI{replies: []reply{fixture(t, "stoch_aapl_1day.json")}})
+		got, err := c.Indicator(t.Context(), "AAPL", "stoch", "1day", nil, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("got %d points, want 3", len(got))
+		}
+		for _, p := range got {
+			if p.First != "slow_k" {
+				t.Errorf("%s: first line %q, want slow_k", p.Datetime, p.First)
+			}
+		}
 	})
 }
 

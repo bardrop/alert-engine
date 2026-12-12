@@ -171,6 +171,44 @@ func TestBacktestReportsARefusedIndicator(t *testing.T) {
 	}
 }
 
+// A rule on an indicator with several lines and no "output" reads the first
+// line of the API's answer, as the spec says: slow_k for stoch.
+func TestBacktestReadsTheFirstLine(t *testing.T) {
+	svc := NewService(stochSource{loadFixture(t)})
+	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"stoch","interval":"1day"}},"op":"gt","right":{"value":50}}}`))
+	hits, err := svc.Backtest(context.Background(), r, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := loadFixture(t).Candles["AAPL"]
+	if len(hits) != 1 || hits[0].Date != last[len(last)-1].Date || hits[0].Values["stoch(1day)"] != 90 {
+		t.Fatalf("hits = %+v, want one firing on the last day, reading slow_k (90)", hits)
+	}
+}
+
+// stochSource answers stoch with slow_k 90 on the last day and 10 before
+// it, and slow_d the other way round: the two lines fire on different days.
+type stochSource struct{ *fixtureSource }
+
+func (s stochSource) Indicator(ctx context.Context, symbol, name, interval string, params map[string]string, n int) ([]market.Point, error) {
+	if name != "stoch" {
+		return s.fixtureSource.Indicator(ctx, symbol, name, interval, params, n)
+	}
+	candles, err := s.TimeSeries(ctx, symbol, interval, n)
+	if err != nil {
+		return nil, err
+	}
+	points := make([]market.Point, len(candles))
+	for i, c := range candles {
+		k, d := 10.0, 90.0
+		if i == len(candles)-1 {
+			k, d = d, k
+		}
+		points[i] = market.Point{Datetime: c.Date, Values: map[string]float64{"slow_k": k, "slow_d": d}, First: "slow_k"}
+	}
+	return points, nil
+}
+
 func TestBacktestHitValues(t *testing.T) {
 	svc := NewService(loadFixture(t))
 	r := mustRule(t, []byte(`{"name":"x","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`))

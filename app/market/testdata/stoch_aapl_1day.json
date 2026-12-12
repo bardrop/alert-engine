@@ -1,0 +1,37 @@
+{
+  "meta": {
+    "symbol": "AAPL",
+    "interval": "1day",
+    "currency": "USD",
+    "exchange_timezone": "America/New_York",
+    "exchange": "NASDAQ",
+    "mic_code": "XNGS",
+    "type": "Common Stock",
+    "indicator": {
+      "name": "STOCH - Stochastic Oscillator",
+      "fast_k_period": 14,
+      "slow_k_period": 1,
+      "slow_d_period": 3,
+      "slow_kma_type": "SMA",
+      "slow_dma_type": "SMA"
+    }
+  },
+  "values": [
+    {
+      "datetime": "2026-12-11",
+      "slow_k": "2.34192",
+      "slow_d": "22.92070"
+    },
+    {
+      "datetime": "2026-12-10",
+      "slow_k": "4.59343",
+      "slow_d": "45.88169"
+    },
+    {
+      "datetime": "2026-12-09",
+      "slow_k": "61.82677",
+      "slow_d": "60.014029"
+    }
+  ],
+  "status": "ok"
+}

@@ -2,6 +2,7 @@
 package market
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -42,6 +43,7 @@ type Candle struct {
 type Point struct {
 	Datetime string             // as the API returns it ("2026-12-11" or "2026-12-12 08:50:00")
 	Values   map[string]float64 // every numeric output, e.g. {"macd":..,"macd_signal":..,"macd_hist":..}
+	First    string             // the line the API sent first, which a rule without "output" reads
 }
 
 // APIError is an error reported by Twelve Data, such as code 400 "**symbol** not found".
@@ -128,7 +130,7 @@ func (c *Client) Indicator(ctx context.Context, symbol, name, interval string, p
 				values[k] = f
 			}
 		}
-		points[i] = Point{Datetime: r.datetime, Values: values}
+		points[i] = Point{Datetime: r.datetime, Values: values, First: r.first}
 	}
 	return points, nil
 }
@@ -224,6 +226,7 @@ type row struct {
 	datetime string         // as the API sent it
 	start    time.Time      // candle open time, in the exchange time zone
 	fields   map[string]any // the whole row; numbers mostly arrive as strings ("47503.33")
+	first    string         // the first key after "datetime", in the API's order
 }
 
 // series returns the last n closed rows of a time series or indicator, oldest first.
@@ -287,7 +290,7 @@ func closedRows(body []byte, sp span, now time.Time, n int) ([]row, error) {
 		Meta struct {
 			ExchangeTimezone string `json:"exchange_timezone"`
 		} `json:"meta"`
-		Values []map[string]any `json:"values"`
+		Values []json.RawMessage `json:"values"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
@@ -301,7 +304,15 @@ func closedRows(body []byte, sp span, now time.Time, n int) ([]row, error) {
 		loc = l
 	}
 	rows := make([]row, 0, min(n, len(resp.Values)))
-	for _, fields := range resp.Values {
+	first := ""
+	if len(resp.Values) > 0 {
+		first = firstLine(resp.Values[0]) // every row lists its lines in the same order
+	}
+	for _, raw := range resp.Values {
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, fmt.Errorf("decode response: %w", err)
+		}
 		dt, _ := fields["datetime"].(string)
 		start, err := parseDatetime(dt, loc)
 		if err != nil {
@@ -310,13 +321,36 @@ func closedRows(body []byte, sp span, now time.Time, n int) ([]row, error) {
 		if sp.end(start).After(now) {
 			continue // still open
 		}
-		rows = append(rows, row{datetime: dt, start: start, fields: fields})
+		rows = append(rows, row{datetime: dt, start: start, fields: fields, first: first})
 		if len(rows) == n {
 			break
 		}
 	}
 	slices.Reverse(rows)
 	return rows, nil
+}
+
+// firstLine returns the first key after "datetime" in one row of values: the
+// indicator's first line. A map loses the order, so it reads the tokens.
+func firstLine(raw json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		if key, _ := t.(string); key != "datetime" {
+			return key
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // parseDatetime parses "2006-01-02 15:04:05" (intraday) or "2006-01-02" (1day and longer) in loc.

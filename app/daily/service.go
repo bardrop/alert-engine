@@ -172,7 +172,7 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 		}
 		byDate := make(map[string]float64, len(points))
 		for _, p := range points {
-			if v, ok := output(p.Values, spec); ok {
+			if v, ok := output(p, spec); ok {
 				byDate[p.Datetime] = v
 			}
 		}
@@ -191,22 +191,15 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 	return d, nil
 }
 
-// output picks the value a rule reads from an indicator row: the named
-// output, else the value named like the indicator, else the only value.
-func output(values map[string]float64, spec condition.IndicatorSpec) (float64, bool) {
-	if spec.Output != "" {
-		v, ok := values[spec.Output]
-		return v, ok
+// output picks the value a rule reads from an indicator point: the named
+// output, else the first line of the API's answer, as the spec says.
+func output(p market.Point, spec condition.IndicatorSpec) (float64, bool) {
+	name := spec.Output
+	if name == "" {
+		name = p.First
 	}
-	if v, ok := values[spec.Name]; ok {
-		return v, true
-	}
-	if len(values) == 1 {
-		for _, v := range values {
-			return v, true
-		}
-	}
-	return 0, false
+	v, ok := p.Values[name]
+	return v, ok
 }
 
 func byEndpoint(paths []string) map[string][]string {
