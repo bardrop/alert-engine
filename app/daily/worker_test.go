@@ -112,8 +112,8 @@ const priceAbove0 = `{"left":{"price":{}},"op":"gt","right":{"value":0}}`
 
 const rsiAbove = `{"left":{"indicator":{"name":"rsi","interval":"1day","time_period":14}},"op":"gt","right":{"value":%d}}`
 
-// failingSource fails the calls for one indicator name with err, as the API
-// would; with err nil it passes them on.
+// failingSource fails the calls for one indicator name or fundamentals
+// endpoint with err, as the API would; with err nil it passes them on.
 type failingSource struct {
 	Source
 	name string
@@ -125,6 +125,13 @@ func (f *failingSource) Indicator(ctx context.Context, symbol, name, interval st
 		return nil, f.err
 	}
 	return f.Source.Indicator(ctx, symbol, name, interval, params, n)
+}
+
+func (f *failingSource) Fundamentals(ctx context.Context, endpoint, symbol string) (any, error) {
+	if endpoint == f.name && f.err != nil {
+		return nil, f.err
+	}
+	return f.Source.Fundamentals(ctx, endpoint, symbol)
 }
 
 func TestWorkerFiresOnceOnTheLastClosedCandle(t *testing.T) {
@@ -240,6 +247,8 @@ func TestWorkerRetriesAfterATransientError(t *testing.T) {
 	}{
 		{"indicator 500", "rsi", &market.APIError{Code: 500, Message: "internal error"}},
 		{"indicator 429", "rsi", &market.APIError{Code: 429, Message: "out of credits"}},
+		{"fundamentals 500", "earnings", &market.APIError{Code: 500, Message: "internal error"}},
+		{"fundamentals 429", "earnings", &market.APIError{Code: 429, Message: "out of credits"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

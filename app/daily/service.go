@@ -175,9 +175,8 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 	}
 	for endpoint := range byEndpoint(fields) {
 		doc, err := s.src.Fundamentals(ctx, endpoint, symbol)
-		var apiErr *market.APIError
 		switch {
-		case errors.As(err, &apiErr):
+		case refused(err):
 			doc = nil // no such data for this symbol (an ETF has no earnings): its fields are missing
 		case err != nil:
 			return nil, fmt.Errorf("%s %s: %w", symbol, endpoint, err)
