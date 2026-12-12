@@ -15,8 +15,9 @@ import (
 var schema string
 
 // Open opens (or creates) the database at path in WAL mode and applies the
-// schema. WAL with synchronous=NORMAL survives a killed process (kill -9):
-// a committed transaction is never lost to a process crash.
+// schema. synchronous=FULL syncs the WAL on every commit, so a committed
+// batch survives kill -9 and a VM stop alike. The engine commits once per
+// batch, so this costs one sync per batch, not per tick.
 //
 // One connection serializes all access: the engine is the only heavy writer,
 // and SQLite allows one writer at a time anyway.
@@ -26,7 +27,7 @@ func Open(path string) (*sql.DB, error) {
 	}
 	dsn := "file:" + path +
 		"?_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=synchronous(FULL)" +
 		"&_pragma=busy_timeout(5000)" +
 		"&_pragma=foreign_keys(on)" +
 		"&_txlock=immediate"

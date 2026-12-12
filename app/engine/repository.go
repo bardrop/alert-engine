@@ -1,0 +1,111 @@
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+
+	"github.com/bardrop/alert-engine/app/alert"
+	"github.com/bardrop/alert-engine/app/condition"
+)
+
+// repository loads and saves the loop's state.
+type repository struct {
+	db     *sql.DB
+	alerts *alert.Repository
+}
+
+func (r *repository) loadRuleStates(ctx context.Context) (map[stateKey]condition.State, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT rule_id, symbol, state FROM rule_state`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[stateKey]condition.State{}
+	for rows.Next() {
+		var k stateKey
+		var raw string
+		if err := rows.Scan(&k.rule, &k.symbol, &raw); err != nil {
+			return nil, err
+		}
+		var st condition.State
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			return nil, fmt.Errorf("rule_state %s/%s: %w", k.rule, k.symbol, err)
+		}
+		out[k] = st
+	}
+	return out, rows.Err()
+}
+
+func (r *repository) loadSymbols(ctx context.Context) (map[string]symbolState, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT symbol, state FROM symbol_state`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]symbolState{}
+	for rows.Next() {
+		var name, raw string
+		if err := rows.Scan(&name, &raw); err != nil {
+			return nil, err
+		}
+		var st symbolState
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			return nil, fmt.Errorf("symbol_state %s: %w", name, err)
+		}
+		out[name] = st
+	}
+	return out, rows.Err()
+}
+
+// commit saves one batch in one transaction: the alerts and the state that
+// produced them.
+func (r *repository) commit(ctx context.Context, b *batch) (err error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := r.alerts.Insert(ctx, tx, b.alerts); err != nil {
+		return err
+	}
+	ruleStmt, err := tx.PrepareContext(ctx, `INSERT INTO rule_state (rule_id, symbol, state) VALUES (?, ?, ?)
+		ON CONFLICT (rule_id, symbol) DO UPDATE SET state = excluded.state`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ruleStmt.Close() }()
+	for _, sl := range b.slots {
+		if sl.removed {
+			continue
+		}
+		raw, err := json.Marshal(sl.st)
+		if err != nil {
+			return err
+		}
+		if _, err := ruleStmt.ExecContext(ctx, sl.rule.ID, sl.sym.name, string(raw)); err != nil {
+			return err
+		}
+	}
+	symStmt, err := tx.PrepareContext(ctx, `INSERT INTO symbol_state (symbol, state) VALUES (?, ?)
+		ON CONFLICT (symbol) DO UPDATE SET state = excluded.state`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = symStmt.Close() }()
+	for _, s := range b.symbols {
+		raw, err := json.Marshal(symbolState{Price: s.price, Time: s.time.UnixNano()})
+		if err != nil {
+			return err
+		}
+		if _, err := symStmt.ExecContext(ctx, s.name, string(raw)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

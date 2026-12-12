@@ -1,0 +1,324 @@
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/bardrop/alert-engine/app/alert"
+	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/rule"
+	"github.com/bardrop/alert-engine/internal/web"
+)
+
+const (
+	queueSize = 4096 // a full queue blocks producers; ticks are never dropped
+	maxBatch  = 1000 // events applied per commit
+)
+
+// Engine evaluates stream rules. Create it with New, call Load, then Run.
+type Engine struct {
+	repo   *repository
+	feed   Feed
+	log    *slog.Logger
+	events chan event
+	done   chan struct{} // closed when Run returns
+
+	// Owned by the loop goroutine (and by Load, before Run starts).
+	symbols map[string]*symbol
+	slots   map[string][]*slot // by rule ID
+}
+
+// New returns an Engine that stores into db and subscribes feed to the live
+// symbols of its rules.
+func New(db *sql.DB, feed Feed, log *slog.Logger) *Engine {
+	return &Engine{
+		repo:    &repository{db: db, alerts: alert.NewRepository(db)},
+		feed:    feed,
+		log:     log,
+		events:  make(chan event, queueSize),
+		done:    make(chan struct{}),
+		symbols: map[string]*symbol{},
+		slots:   map[string][]*slot{},
+	}
+}
+
+// Load restores the saved state and indexes the stream rules. Call it once,
+// before Run.
+func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
+	saved, err := e.repo.loadSymbols(ctx)
+	if err != nil {
+		return err
+	}
+	for name, st := range saved {
+		e.symbols[name] = &symbol{name: name, price: st.Price, time: time.Unix(0, st.Time).UTC(), ticked: true}
+	}
+	states, err := e.repo.loadRuleStates(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range rules {
+		e.addRule(&rules[i], states)
+	}
+	e.log.Info("engine loaded", "rules", len(e.slots), "symbols", len(e.symbols))
+	return nil
+}
+
+// Run is the loop. It blocks for one event, drains up to maxBatch more,
+// applies them in order and commits once. It returns nil when ctx ends and
+// an error if a commit fails: the process should then exit and restart from
+// the last commit (fail-stop) rather than run on unsaved state.
+func (e *Engine) Run(ctx context.Context) error {
+	defer close(e.done)
+	b := &batch{}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case ev := <-e.events:
+			ev.apply(e, b)
+		}
+	drain:
+		for range maxBatch - 1 {
+			select {
+			case ev := <-e.events:
+				ev.apply(e, b)
+			default:
+				break drain
+			}
+		}
+		// The batch commits even if shutdown starts now.
+		if err := e.flush(context.WithoutCancel(ctx), b); err != nil {
+			return err
+		}
+	}
+}
+
+// Live feeds a tick from the market stream. It blocks while the queue is full.
+func (e *Engine) Live(t Tick) {
+	_ = e.send(context.Background(), liveTick(t))
+}
+
+// Eval applies ticks from POST /eval/ticks through the same path as live
+// ticks. It returns after their alerts are committed. A bad request gives
+// *ValidationError and applies nothing.
+func (e *Engine) Eval(ctx context.Context, ticks []Tick) (int, error) {
+	req := &evalTicks{ticks: ticks, reply: make(chan error, 1)}
+	if err := e.send(ctx, req); err != nil {
+		return 0, err
+	}
+	select {
+	case err := <-req.reply:
+		if err != nil {
+			return 0, err
+		}
+		return len(ticks), nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-e.done:
+		return 0, ErrStopped
+	}
+}
+
+// RuleAdded indexes a new stream rule (rule.Listener).
+func (e *Engine) RuleAdded(r rule.Rule) {
+	if r.Kind == condition.Stream {
+		_ = e.send(context.Background(), ruleAdded(r))
+	}
+}
+
+// RuleRemoved stops evaluating a rule (rule.Listener).
+func (e *Engine) RuleRemoved(r rule.Rule) {
+	if r.Kind == condition.Stream {
+		_ = e.send(context.Background(), ruleRemoved(r))
+	}
+}
+
+func (e *Engine) send(ctx context.Context, ev event) error {
+	select {
+	case e.events <- ev:
+		return nil
+	case <-e.done:
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// event is anything the loop applies, in arrival order.
+type event interface{ apply(e *Engine, b *batch) }
+
+type (
+	liveTick    Tick
+	ruleAdded   rule.Rule
+	ruleRemoved rule.Rule
+	evalTicks   struct {
+		ticks []Tick
+		reply chan error // buffered: the loop never waits on a caller
+	}
+)
+
+func (t liveTick) apply(e *Engine, b *batch) {
+	if s := e.symbols[t.Symbol]; s != nil && s.ticked && t.Time.Before(s.time) {
+		e.log.Debug("dropped out-of-order live tick", "symbol", t.Symbol, "time", t.Time, "last", s.time)
+		return
+	}
+	e.tick(Tick(t), b)
+}
+
+func (r ruleAdded) apply(e *Engine, _ *batch) {
+	x := rule.Rule(r)
+	e.addRule(&x, nil)
+}
+
+func (r ruleRemoved) apply(e *Engine, _ *batch) {
+	for _, sl := range e.slots[r.ID] {
+		sl.removed = true
+		sl.sym.slots = slices.DeleteFunc(sl.sym.slots, func(x *slot) bool { return x == sl })
+	}
+	delete(e.slots, r.ID)
+}
+
+func (req *evalTicks) apply(e *Engine, b *batch) {
+	if err := e.checkEval(req.ticks); err != nil {
+		req.reply <- err
+		return
+	}
+	for _, t := range req.ticks {
+		e.tick(t, b)
+	}
+	b.waiters = append(b.waiters, req)
+}
+
+// checkEval rejects the whole request if any tick is not for an EVAL: symbol
+// or is older than the symbol's previous tick (in this request or saved).
+func (e *Engine) checkEval(ticks []Tick) error {
+	last := map[string]time.Time{}
+	for i, t := range ticks {
+		if !strings.HasPrefix(t.Symbol, EvalPrefix) {
+			return &ValidationError{fmt.Sprintf(
+				"ticks[%d]: symbol %q does not start with %q; this endpoint feeds only EVAL: symbols, live symbols come from the market stream",
+				i, t.Symbol, EvalPrefix)}
+		}
+		prev, seen := last[t.Symbol]
+		if s := e.symbols[t.Symbol]; !seen && s != nil && s.ticked {
+			prev, seen = s.time, true
+		}
+		if seen && t.Time.Before(prev) {
+			return &ValidationError{fmt.Sprintf(
+				"ticks[%d]: %s timestamp %s is before the previous tick (%s); send each symbol's ticks in time order",
+				i, t.Symbol, web.FormatTime(t.Time), web.FormatTime(prev))}
+		}
+		last[t.Symbol] = t.Time
+	}
+	return nil
+}
+
+// tick updates the symbol and checks only the rules on that symbol.
+func (e *Engine) tick(t Tick, b *batch) {
+	s := e.symbol(t.Symbol)
+	s.price, s.time, s.ticked = t.Price, t.Time, true
+	b.touchSymbol(s)
+	if len(s.slots) == 0 {
+		return
+	}
+	env := streamEnv{s}
+	detected := time.Now().UTC()
+	for _, sl := range s.slots {
+		fired, values := sl.rule.Parsed.Step(env, &sl.st)
+		b.touchSlot(sl)
+		if !fired {
+			continue
+		}
+		b.alerts = append(b.alerts, alert.Alert{
+			ID:          fmt.Sprintf("%s:%s:%d", sl.rule.ID, s.name, sl.st.FireSeq),
+			UserID:      sl.rule.UserID,
+			RuleID:      sl.rule.ID,
+			Symbol:      s.name,
+			TriggeredAt: t.Time,
+			DetectedAt:  detected,
+			Values:      values,
+		})
+	}
+}
+
+// addRule indexes a stream rule on each of its symbols, with saved state
+// when there is some, and subscribes the live ones.
+func (e *Engine) addRule(r *rule.Rule, saved map[stateKey]condition.State) {
+	if r.Kind != condition.Stream || e.slots[r.ID] != nil {
+		return
+	}
+	var live []string
+	for _, name := range r.Symbols {
+		s := e.symbol(name)
+		sl := &slot{rule: r, sym: s, st: saved[stateKey{r.ID, name}]}
+		s.slots = append(s.slots, sl)
+		e.slots[r.ID] = append(e.slots[r.ID], sl)
+		if !strings.HasPrefix(name, EvalPrefix) {
+			live = append(live, name)
+		}
+	}
+	if len(live) > 0 {
+		e.feed.Subscribe(live...)
+	}
+}
+
+func (e *Engine) symbol(name string) *symbol {
+	s := e.symbols[name]
+	if s == nil {
+		s = &symbol{name: name}
+		e.symbols[name] = s
+	}
+	return s
+}
+
+// batch collects what one loop turn changed.
+type batch struct {
+	alerts  []alert.Alert
+	slots   []*slot
+	symbols []*symbol
+	waiters []*evalTicks
+}
+
+func (b *batch) touchSlot(sl *slot) {
+	if !sl.dirty {
+		sl.dirty = true
+		b.slots = append(b.slots, sl)
+	}
+}
+
+func (b *batch) touchSymbol(s *symbol) {
+	if !s.dirty {
+		s.dirty = true
+		b.symbols = append(b.symbols, s)
+	}
+}
+
+// flush commits the batch, answers the eval callers and resets the batch.
+func (e *Engine) flush(ctx context.Context, b *batch) error {
+	var err error
+	if len(b.slots) > 0 || len(b.symbols) > 0 || len(b.alerts) > 0 {
+		err = e.repo.commit(ctx, b)
+	}
+	for _, w := range b.waiters {
+		w.reply <- err
+	}
+	if err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	for _, sl := range b.slots {
+		sl.dirty = false
+	}
+	for _, s := range b.symbols {
+		s.dirty = false
+	}
+	if len(b.alerts) > 0 {
+		e.log.Info("alerts", "count", len(b.alerts))
+	}
+	*b = batch{alerts: b.alerts[:0], slots: b.slots[:0], symbols: b.symbols[:0], waiters: b.waiters[:0]}
+	return nil
+}

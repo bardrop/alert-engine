@@ -1,0 +1,273 @@
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log/slog"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bardrop/alert-engine/app/alert"
+	"github.com/bardrop/alert-engine/app/rule"
+	"github.com/bardrop/alert-engine/internal/db"
+)
+
+type fakeFeed struct {
+	mu   sync.Mutex
+	subs []string
+}
+
+func (f *fakeFeed) Subscribe(symbols ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.subs = append(f.subs, symbols...)
+}
+
+func (f *fakeFeed) subscribed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.subs)
+}
+
+// harness is one engine process over a database file; restart() simulates a
+// kill and a fresh boot on the same file.
+type harness struct {
+	t      *testing.T
+	path   string
+	conn   *sql.DB
+	eng    *Engine
+	feed   *fakeFeed
+	rules  *rule.Service
+	alerts *alert.Repository
+	stop   func()
+}
+
+func newHarness(t *testing.T) *harness {
+	h := &harness{t: t, path: filepath.Join(t.TempDir(), "engine.db")}
+	h.boot()
+	t.Cleanup(h.shutdown)
+	return h
+}
+
+func (h *harness) boot() {
+	h.t.Helper()
+	conn, err := db.Open(h.path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.conn = conn
+	h.feed = &fakeFeed{}
+	h.eng = New(conn, h.feed, slog.New(slog.DiscardHandler))
+	h.rules = rule.NewService(rule.NewRepository(conn), h.eng)
+	h.alerts = alert.NewRepository(conn)
+	all, err := h.rules.All(context.Background())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := h.eng.Load(context.Background(), all); err != nil {
+		h.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.eng.Run(ctx) }()
+	h.stop = func() {
+		cancel()
+		if err := <-done; err != nil {
+			h.t.Errorf("engine stopped with %v", err)
+		}
+		_ = h.conn.Close()
+	}
+}
+
+func (h *harness) shutdown() {
+	if h.stop != nil {
+		h.stop()
+		h.stop = nil
+	}
+}
+
+func (h *harness) restart() {
+	h.shutdown()
+	h.boot()
+}
+
+func (h *harness) rule(user, body string) rule.Rule {
+	h.t.Helper()
+	r, err := h.rules.Create(context.Background(), user, []byte(body))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return r
+}
+
+func (h *harness) eval(ticks ...Tick) error {
+	h.t.Helper()
+	n, err := h.eng.Eval(context.Background(), ticks)
+	if err == nil && n != len(ticks) {
+		h.t.Fatalf("accepted %d, want %d", n, len(ticks))
+	}
+	return err
+}
+
+func (h *harness) mustEval(ticks ...Tick) {
+	h.t.Helper()
+	if err := h.eval(ticks...); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) alertsOf(user string) []alert.Alert {
+	h.t.Helper()
+	as, err := h.alerts.Since(context.Background(), user, time.Time{}, 1000)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return as
+}
+
+var t0 = time.Date(2026, 12, 12, 15, 0, 0, 120_000_000, time.UTC)
+
+func tick(sym string, price float64, offset time.Duration) Tick {
+	return Tick{Symbol: sym, Price: price, Time: t0.Add(offset)}
+}
+
+const gtZero = `{"name":"gt0","symbols":["EVAL:A"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":0}}}`
+
+func TestEvalFiresOnce(t *testing.T) {
+	h := newHarness(t)
+	r := h.rule("u1", gtZero)
+	h.mustEval(tick("EVAL:A", 1, 0), tick("EVAL:A", 2, time.Second), tick("EVAL:A", 3, 2*time.Second))
+
+	as := h.alertsOf("u1")
+	if len(as) != 1 {
+		t.Fatalf("alerts = %d, want 1", len(as))
+	}
+	a := as[0]
+	if a.ID != r.ID+":EVAL:A:1" || a.RuleID != r.ID || a.Symbol != "EVAL:A" || !a.TriggeredAt.Equal(t0) || a.Values["price"] != 1 {
+		t.Fatalf("alert = %+v", a)
+	}
+}
+
+func TestEvalAllOrNothing(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", gtZero)
+	err := h.eval(tick("EVAL:A", 1, 0), tick("EVAL:A", 2, -time.Millisecond))
+	var verr *ValidationError
+	if !errors.As(err, &verr) || !strings.Contains(err.Error(), "ticks[1]: EVAL:A timestamp") {
+		t.Fatalf("err = %v, want a ValidationError about ticks[1]", err)
+	}
+	if n := len(h.alertsOf("u1")); n != 0 {
+		t.Fatalf("alerts = %d, want 0: the request is all or nothing", n)
+	}
+	// Nothing from the rejected request was applied, so an earlier time is fine.
+	h.mustEval(tick("EVAL:A", 1, -time.Second))
+}
+
+func TestEvalRejectsLiveSymbols(t *testing.T) {
+	h := newHarness(t)
+	err := h.eval(tick("BTC/USD", 1, 0))
+	var verr *ValidationError
+	if !errors.As(err, &verr) || !strings.Contains(err.Error(), `ticks[0]: symbol "BTC/USD"`) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// Review Focus 3: order is checked against earlier requests, also after a restart.
+func TestEvalOrderAcrossRequestsAndRestart(t *testing.T) {
+	h := newHarness(t)
+	h.mustEval(tick("EVAL:A", 1, time.Second))
+	if err := h.eval(tick("EVAL:A", 1, 0)); err == nil {
+		t.Fatal("a tick before the previous request's tick must be rejected")
+	}
+	h.mustEval(tick("EVAL:A", 1, time.Second)) // equal time is in order
+	h.restart()
+	if err := h.eval(tick("EVAL:A", 1, 0)); err == nil {
+		t.Fatal("after a restart, the saved last tick time must still apply")
+	}
+}
+
+// Review Focus 2: ticks carry second-resolution times, so two firings can
+// share a timestamp; each still gets its own alert.
+func TestSameSecondTwoFirings(t *testing.T) {
+	h := newHarness(t)
+	r := h.rule("u1", `{"name":"gt1","symbols":["EVAL:A"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}}`)
+	h.mustEval(tick("EVAL:A", 2, 0), tick("EVAL:A", 0, 0), tick("EVAL:A", 2, 0))
+	as := h.alertsOf("u1")
+	if len(as) != 2 || as[0].ID == as[1].ID || as[1].ID != r.ID+":EVAL:A:2" {
+		t.Fatalf("alerts = %+v, want 2 with distinct ids", as)
+	}
+}
+
+func TestTickChecksOnlyOwnSymbol(t *testing.T) {
+	h := newHarness(t)
+	r := h.rule("u1", `{"name":"b","symbols":["EVAL:B"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":0}}}`)
+	h.mustEval(tick("EVAL:A", 1, 0))
+	var n int
+	if err := h.conn.QueryRow(`SELECT COUNT(*) FROM rule_state WHERE rule_id = ?`, r.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rule on EVAL:B has %d state rows after a tick on EVAL:A (err %v)", n, err)
+	}
+}
+
+func TestRuleRemovedStopsAlerts(t *testing.T) {
+	h := newHarness(t)
+	r := h.rule("u1", gtZero)
+	h.mustEval(tick("EVAL:A", 1, 0))
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.mustEval(tick("EVAL:A", -1, time.Second), tick("EVAL:A", 1, 2*time.Second))
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("alerts = %d, want 1: a deleted rule must not fire", n)
+	}
+}
+
+// Level 3: a firing is never repeated after a restart.
+func TestRestartDoesNotRepeat(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", gtZero)
+	h.mustEval(tick("EVAL:A", 1, 0))
+	h.restart()
+	h.mustEval(tick("EVAL:A", 2, time.Second))
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("alerts = %d, want 1 after a restart", n)
+	}
+	// It re-arms and fires again with the next id.
+	h.mustEval(tick("EVAL:A", -1, 2*time.Second), tick("EVAL:A", 1, 3*time.Second))
+	as := h.alertsOf("u1")
+	if len(as) != 2 || !strings.HasSuffix(as[1].ID, ":2") {
+		t.Fatalf("alerts = %+v", as)
+	}
+}
+
+func TestCrossStateSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", `{"name":"x","symbols":["EVAL:A"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":10}}}`)
+	h.mustEval(tick("EVAL:A", 9, 0))
+	h.restart()
+	h.mustEval(tick("EVAL:A", 11, time.Second))
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("alerts = %d, want 1: the previous tick from before the restart counts", n)
+	}
+}
+
+func TestLiveSymbolsSubscribeAndFire(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", `{"name":"btc","symbols":["BTC/USD","EVAL:A"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":0}}}`)
+	h.eng.Live(Tick{Symbol: "BTC/USD", Price: 90000, Time: time.Now().UTC()})
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.alertsOf("u1")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(h.alertsOf("u1")); n != 1 {
+		t.Fatalf("alerts = %d, want 1 from a live tick", n)
+	}
+	h.restart()
+	if subs := h.feed.subscribed(); !slices.Contains(subs, "BTC/USD") || slices.Contains(subs, "EVAL:A") {
+		t.Fatalf("subscribed at boot = %v, want BTC/USD and never EVAL:", subs)
+	}
+}
