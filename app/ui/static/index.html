@@ -1067,7 +1067,7 @@ function renderSyms() {
 function addSyms(text) {
   const added = [];
   for (const p of String(text).split(/[\s,]+/)) {
-    const s = p.trim().toUpperCase();
+    const s = p.trim(); // case kept: 0xBTC/USD is not 0XBTC/USD
     if (s && !model.symbols.includes(s)) { model.symbols.push(s); added.push(s); }
   }
   if (added.length) { renderSyms(); changed(); fetchQuotes(added); }
@@ -1280,17 +1280,19 @@ function closeSheet() {
 
 /* ================= quotes ================= */
 const quotes = new Map();       // symbol -> {price, as_of}
+const quoteMisses = new Map();  // symbol -> why the server has no price for it
 const quoteAsked = new Set();   // symbols asked for at least once
 function quoteEl(sym) {
   const el = h('span', { class: 'px', 'data-quote': sym });
   paintQuote(el);
   return el;
 }
+// A price shows its time on hover; a symbol with no price shows a dash and why.
 function paintQuote(el) {
-  const q = quotes.get(el.dataset.quote);
-  el.textContent = q ? fmtPrice(q.price) : '';
+  const q = quotes.get(el.dataset.quote), why = quoteMisses.get(el.dataset.quote);
   const at = q && q.as_of ? new Date(q.as_of) : null;
-  el.title = at && !isNaN(at) ? `as of ${hm(at)}` : '';
+  el.textContent = q ? fmtPrice(q.price) : why ? '—' : '';
+  el.title = q ? (at && !isNaN(at) ? `as of ${hm(at)}` : '') : why || '';
 }
 function symbolsOnScreen() {
   const set = new Set();
@@ -1313,7 +1315,11 @@ async function fetchQuotes(symbols) {
     for (const q of (j && Array.isArray(j.quotes) ? j.quotes : [])) {
       if (q && typeof q.symbol === 'string' && typeof q.price === 'number' && Number.isFinite(q.price)) {
         quotes.set(q.symbol, { price: q.price, as_of: q.as_of });
+        quoteMisses.delete(q.symbol);
       }
+    }
+    for (const m of (j && Array.isArray(j.missing) ? j.missing : [])) {
+      if (m && typeof m.symbol === 'string' && typeof m.reason === 'string') quoteMisses.set(m.symbol, m.reason);
     }
     document.querySelectorAll('[data-quote]').forEach(el => { if (chunk.includes(el.dataset.quote)) paintQuote(el); });
   }
