@@ -4,11 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
-	"net/http"
 	"slices"
 	"sort"
 	"sync"
@@ -202,7 +200,7 @@ func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules 
 			}
 			return
 		}
-		for _, err := range d.refused {
+		for _, err := range d.rejected {
 			w.log.Warn("daily indicator refused: its rules see no data", "symbol", symbol, "error", err)
 		}
 		e.data, e.fetched, e.due = d, now, nextClose(d, now)
@@ -318,8 +316,7 @@ func nextClose(d *series, now time.Time) time.Time {
 // retryAfter is how long to wait after a failed fetch: a symbol the API
 // refuses waits for hours, anything else is tried on the next pass.
 func retryAfter(err error) time.Duration {
-	var apiErr *market.APIError
-	if errors.As(err, &apiErr) && apiErr.Code != http.StatusTooManyRequests && apiErr.Code < 500 {
+	if market.Rejected(err) {
 		return noDataRetry
 	}
 	return 0

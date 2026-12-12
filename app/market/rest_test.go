@@ -155,6 +155,29 @@ func TestAPIError(t *testing.T) {
 	}
 }
 
+func TestRejected(t *testing.T) {
+	tests := []struct {
+		err  error
+		want bool
+	}{
+		{&APIError{Code: 400, Message: "**symbol** not found"}, true},
+		{&APIError{Code: 403, Message: "not in your plan"}, true},
+		{wrap("/rsi", "AAPL", &APIError{Code: 404, Message: "not found"}), true},
+		{&APIError{Code: 429, Message: "out of credits"}, false},
+		{&APIError{Code: 500, Message: "internal error"}, false},
+		{&APIError{Code: 502, Message: "502 Bad Gateway"}, false},
+		{&APIError{Code: 0, Message: "no code"}, false},
+		{errors.New("connection refused"), false},
+		{context.DeadlineExceeded, false},
+		{nil, false},
+	}
+	for _, tt := range tests {
+		if got := Rejected(tt.err); got != tt.want {
+			t.Errorf("Rejected(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+}
+
 func TestRetryAfter429InTheNextMinute(t *testing.T) {
 	tests := []struct {
 		name    string

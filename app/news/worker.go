@@ -6,10 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -286,8 +284,7 @@ func (w *Worker) fetch(ctx context.Context, symbol string, since time.Time) ([]m
 // wait is how long until the next poll after one that ended with err: a
 // symbol the API refuses (a 4xx other than 429) waits longer.
 func wait(err error) time.Duration {
-	var apiErr *market.APIError
-	if errors.As(err, &apiErr) && apiErr.Code >= 400 && apiErr.Code < 500 && apiErr.Code != http.StatusTooManyRequests {
+	if market.Rejected(err) {
 		return rejectedWait
 	}
 	return pollEvery

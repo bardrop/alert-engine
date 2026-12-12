@@ -52,6 +52,15 @@ type APIError struct {
 
 func (e *APIError) Error() string { return e.Message }
 
+// Rejected reports whether err is Twelve Data refusing the request itself: an
+// *APIError with a 4xx code other than 429, such as an unknown symbol. Asking
+// again soon gets the same answer. A 429, a 5xx or a network error may pass
+// on a retry.
+func Rejected(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Code >= 400 && apiErr.Code < 500 && apiErr.Code != http.StatusTooManyRequests
+}
+
 // Client calls the Twelve Data REST API. It is safe for concurrent use.
 // Every request spends a credit from the Limiter. Successful responses are cached for 10 minutes.
 type Client struct {

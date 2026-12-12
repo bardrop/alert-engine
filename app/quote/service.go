@@ -3,8 +3,6 @@ package quote
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"sync"
 	"time"
 
@@ -95,7 +93,7 @@ func (s *Service) quote(ctx context.Context, symbol string) (Quote, bool) {
 		if err == nil {
 			return v.(Quote), true
 		}
-		if rejected(err) {
+		if market.Rejected(err) {
 			s.miss(symbol)
 		}
 	}
@@ -119,12 +117,4 @@ func (s *Service) miss(symbol string) {
 		}
 	}
 	s.misses[symbol] = time.Now()
-}
-
-// rejected reports whether the API refused the request itself (a 4xx other
-// than 429), such as an unknown symbol: asking again soon would only spend
-// credits.
-func rejected(err error) bool {
-	apiErr, ok := errors.AsType[*market.APIError](err)
-	return ok && apiErr.Code >= 400 && apiErr.Code < 500 && apiErr.Code != http.StatusTooManyRequests
 }

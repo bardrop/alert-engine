@@ -4,9 +4,7 @@ package daily
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -82,8 +80,8 @@ func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, e
 			if err != nil {
 				return err
 			}
-			if len(data.refused) > 0 {
-				return data.refused[0] // the rule's own indicator is bad: say so
+			if len(data.rejected) > 0 {
+				return data.rejected[0] // the rule's own indicator is bad: say so
 			}
 			perSymbol[i] = replay(r.Parsed, symbol, data)
 			return nil
@@ -124,7 +122,7 @@ type series struct {
 	candles    []market.Candle               // closed, oldest first
 	indicators map[string]map[string]float64 // spec key → date → value; nil = the API refused the spec
 	docs       map[string]any                // fundamentals endpoint → response; nil = no data for this symbol
-	refused    []error                       // the indicators the API refused
+	rejected   []error                       // the indicators the API refused
 }
 
 // dayEnv is the condition.Env of one candle of a series.
@@ -157,9 +155,9 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 	d := &series{candles: candles, indicators: map[string]map[string]float64{}, docs: map[string]any{}}
 	for _, spec := range specs {
 		points, err := s.src.Indicator(ctx, symbol, spec.Name, spec.Interval, spec.Params, n)
-		if refused(err) {
+		if market.Rejected(err) {
 			d.indicators[spec.Key()] = nil // held, so it is not asked for again on every pass
-			d.refused = append(d.refused, fmt.Errorf("%s %s: %w", symbol, spec.Name, err))
+			d.rejected = append(d.rejected, fmt.Errorf("%s %s: %w", symbol, spec.Name, err))
 			continue
 		}
 		if err != nil {
@@ -176,7 +174,7 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 	for endpoint := range byEndpoint(fields) {
 		doc, err := s.src.Fundamentals(ctx, endpoint, symbol)
 		switch {
-		case refused(err):
+		case market.Rejected(err):
 			doc = nil // no such data for this symbol (an ETF has no earnings): its fields are missing
 		case err != nil:
 			return nil, fmt.Errorf("%s %s: %w", symbol, endpoint, err)
@@ -184,14 +182,6 @@ func (s *Service) load(ctx context.Context, symbol string, n int, specs []condit
 		d.docs[endpoint] = doc
 	}
 	return d, nil
-}
-
-// refused reports whether the API refused the request itself (a 4xx other
-// than 429), such as an unknown indicator: asking again soon would get the
-// same answer.
-func refused(err error) bool {
-	apiErr, ok := errors.AsType[*market.APIError](err)
-	return ok && apiErr.Code >= 400 && apiErr.Code < 500 && apiErr.Code != http.StatusTooManyRequests
 }
 
 // output picks the value a rule reads from an indicator row: the named
