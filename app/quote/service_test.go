@@ -106,6 +106,23 @@ func TestAPIFailureFallsBackToTheOldTick(t *testing.T) {
 	})
 }
 
+// An EVAL: symbol has no API data: only its tick counts, however old.
+func TestEvalSymbolUsesOnlyItsTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := time.Now().Add(-time.Hour)
+		src := &fakeSource{}
+		s := NewService(fakeLive{"EVAL:A": {Price: 101, AsOf: old}}, src)
+
+		got := s.Quotes(t.Context(), []string{"EVAL:A", "EVAL:B"})
+		if want := []Quote{{"EVAL:A", 101, old}}; !same(got, want) {
+			t.Errorf("Quotes = %v, want %v", got, want)
+		}
+		if asked := src.asked(); len(asked) != 0 {
+			t.Errorf("asked the API for %v, want no call", asked)
+		}
+	})
+}
+
 func TestUnknownSymbolIsNotAskedForAgainForAWhile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &fakeSource{}

@@ -3,12 +3,14 @@ package quote
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/bardrop/alert-engine/app/engine"
 	"github.com/bardrop/alert-engine/app/market"
 )
 
@@ -79,13 +81,14 @@ func (s *Service) Quotes(ctx context.Context, symbols []string) []Quote {
 }
 
 // quote returns the fresh live tick, else the API's price, else an old live
-// tick: an old price beats none.
+// tick: an old price beats none. An EVAL: symbol has no API data, so only its
+// tick counts.
 func (s *Service) quote(ctx context.Context, symbol string) (Quote, bool) {
 	price, at, live := s.live.LastPrice(symbol)
 	if live && time.Since(at) < fresh {
 		return Quote{symbol, price, at}, true
 	}
-	if !s.missed(symbol) {
+	if !strings.HasPrefix(symbol, engine.EvalPrefix) && !s.missed(symbol) {
 		v, err, _ := s.asks.Do(symbol, func() (any, error) {
 			p, asOf, err := s.src.Price(ctx, symbol)
 			return Quote{symbol, p, asOf}, err
