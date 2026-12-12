@@ -19,17 +19,51 @@ type fakeHistory struct {
 	mu      sync.Mutex
 	candles map[string][]market.Candle // by symbol + " " + interval
 	calls   int
+	busy    int   // the first calls fail with a 429
+	err     error // when set, every call fails with it
 }
 
 func (f *fakeHistory) TimeSeries(_ context.Context, symbol, interval string, n int) ([]market.Candle, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.calls <= f.busy {
+		return nil, &market.APIError{Code: 429, Message: "too many requests"}
+	}
 	c, ok := f.candles[symbol+" "+interval]
 	if !ok {
 		return nil, errors.New("no data")
 	}
 	return c[max(0, len(c)-n):], nil
+}
+
+func (f *fakeHistory) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// waitCandles returns once candles of symbol are saved.
+func (h *harness) waitCandles(symbol string) {
+	h.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.sync()
+		var n int
+		if err := h.conn.QueryRow(`SELECT COUNT(*) FROM candles WHERE symbol = ?`, symbol).Scan(&n); err != nil {
+			h.t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("no candles of %s saved", symbol)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 const sma2Cross10 = `{"name":"sma","symbols":["EVAL:A"],"condition":
@@ -374,21 +408,7 @@ func TestWarmOnlySymbolHasNoPriceAfterRestart(t *testing.T) {
 	h.hist.candles = map[string][]market.Candle{"QQQ 1min": {{Start: minute.Add(-time.Minute), Close: 10}}}
 	h.rule("u1", `{"name":"q","symbols":["QQQ"],"condition":
 		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":1}},"op":"gt","right":{"value":5}}}`)
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		h.sync()
-		var n int
-		if err := h.conn.QueryRow(`SELECT COUNT(*) FROM candles WHERE symbol = 'QQQ'`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		if n > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("warm-up not saved")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	h.waitCandles("QQQ")
 	h.restart()
 	if p, at, ok := h.eng.LastPrice("QQQ"); ok {
 		t.Fatalf("LastPrice = %v at %v, want none: QQQ never ticked", p, at)
@@ -416,5 +436,39 @@ func TestLongPeriodStaysReadyAfterRestart(t *testing.T) {
 	h.mustEval(minutes(802, 400)...)
 	if n := len(h.alertsOf("u1")); n != 1 {
 		t.Fatalf("alerts = %d, want 1: sma(800) must be ready again after the restart", n)
+	}
+}
+
+func smaOn(symbol string) string {
+	return fmt.Sprintf(`{"name":"w","symbols":[%q],"condition":
+		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":2}},"op":"gt","right":{"value":0}}}`, symbol)
+}
+
+// A warm-up that fails (the API is busy) is tried again until it works.
+func TestWarmUpRetriesUntilItWorks(t *testing.T) {
+	h := newHarness(t)
+	h.eng.warmRetry = 5 * time.Millisecond
+	minute := time.Now().UTC().Truncate(time.Minute)
+	h.hist.busy = 2
+	h.hist.candles = map[string][]market.Candle{"RTY 1min": {
+		{Start: minute.Add(-2 * time.Minute), Close: 10},
+		{Start: minute.Add(-time.Minute), Close: 20},
+	}}
+	h.rule("u1", smaOn("RTY"))
+	h.waitCandles("RTY")
+	if n := h.hist.callCount(); n != 3 {
+		t.Fatalf("calls = %d, want 3: two busy answers, then the candles", n)
+	}
+}
+
+// A refused warm-up (such as an unknown symbol) is not tried again.
+func TestRefusedWarmUpIsNotRetried(t *testing.T) {
+	h := newHarness(t)
+	h.eng.warmRetry = 5 * time.Millisecond
+	h.hist.err = &market.APIError{Code: 404, Message: "symbol not found"}
+	h.rule("u1", smaOn("NOPE"))
+	time.Sleep(100 * time.Millisecond)
+	if n := h.hist.callCount(); n != 1 {
+		t.Fatalf("calls = %d, want 1", n)
 	}
 }

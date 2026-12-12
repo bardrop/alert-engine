@@ -21,6 +21,7 @@ const (
 	queueSize      = 4096 // a full queue blocks producers; ticks are never dropped
 	maxBatch       = 1000 // events applied per commit
 	warmUpsAtATime = 4    // concurrent warm-up fetches
+	maxWarmRetry   = 10 * time.Minute
 )
 
 // History gives closed candles to warm up live symbols' indicators:
@@ -41,6 +42,7 @@ type Engine struct {
 	warmCtx    context.Context // cancelled when Run returns: stops warm-up fetches
 	warmCancel context.CancelFunc
 	warmSlots  chan struct{} // bounds concurrent warm-up fetches
+	warmRetry  time.Duration // the first wait before a failed warm-up is tried again; it doubles up to maxWarmRetry
 
 	// The last committed price of each symbol, for readers outside the loop.
 	pricesMu sync.RWMutex
@@ -66,6 +68,7 @@ func New(db *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 		warmCtx:    warmCtx,
 		warmCancel: warmCancel,
 		warmSlots:  make(chan struct{}, warmUpsAtATime),
+		warmRetry:  30 * time.Second,
 		prices:     map[string]quote{},
 		symbols:    map[string]*symbol{},
 		slots:      map[string][]*slot{},
@@ -371,34 +374,61 @@ func (e *Engine) symbol(name string) *symbol {
 }
 
 // requestWarmUp fetches closed candles for a live (symbol, interval) once per
-// process, off the loop. They arrive as a warmUp event. On failure the
-// indicators get ready from live candles instead.
+// process, off the loop. They arrive as a warmUp event. Meanwhile the
+// indicators warm from live candles.
 func (e *Engine) requestWarmUp(symbol, interval string) {
 	key := symbol + " " + interval
 	if e.warming[key] {
 		return
 	}
 	e.warming[key] = true
-	go func() {
+	go e.warmUp(symbol, interval)
+}
+
+// warmUp fetches until it works, waiting longer after each failure. It stops
+// if the API refuses the request (such as an unknown symbol): asking again
+// gets the same answer.
+func (e *Engine) warmUp(symbol, interval string) {
+	wait := e.warmRetry
+	for {
+		candles, err := e.fetchCandles(symbol, interval)
+		switch {
+		case err == nil:
+			_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, candles: candles})
+			return
+		case e.warmCtx.Err() != nil:
+			return
+		case market.Rejected(err):
+			e.log.Warn("warm-up refused; indicators will warm from live candles", "symbol", symbol, "interval", interval, "err", err)
+			return
+		}
+		e.log.Warn("warm-up failed; trying again", "symbol", symbol, "interval", interval, "in", wait, "err", err)
 		select {
-		case e.warmSlots <- struct{}{}:
-			defer func() { <-e.warmSlots }()
+		case <-time.After(wait):
 		case <-e.warmCtx.Done():
 			return
 		}
-		got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, maxCandles)
-		if err != nil {
-			if e.warmCtx.Err() == nil {
-				e.log.Warn("warm-up failed; indicators will warm from live candles", "symbol", symbol, "interval", interval, "err", err)
-			}
-			return
-		}
-		candles := make([]candle, len(got))
-		for i, c := range got {
-			candles[i] = candle{start: c.Start.UTC(), close: c.Close}
-		}
-		_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, candles: candles})
-	}()
+		wait = min(2*wait, maxWarmRetry)
+	}
+}
+
+// fetchCandles gets the closed candles, holding one of the warm-up slots.
+func (e *Engine) fetchCandles(symbol, interval string) ([]candle, error) {
+	select {
+	case e.warmSlots <- struct{}{}:
+		defer func() { <-e.warmSlots }()
+	case <-e.warmCtx.Done():
+		return nil, e.warmCtx.Err()
+	}
+	got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, maxCandles)
+	if err != nil {
+		return nil, err
+	}
+	candles := make([]candle, len(got))
+	for i, c := range got {
+		candles[i] = candle{start: c.Start.UTC(), close: c.Close}
+	}
+	return candles, nil
 }
 
 // batch collects what one loop turn changed.
