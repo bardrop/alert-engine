@@ -67,3 +67,38 @@ func postTo(h http.Handler, path, body string) (int, map[string]any) {
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	return w.Code, out
 }
+
+// A field the endpoint does not read used to be dropped without a word, so
+// a tick with "ts" instead of "timestamp" said the timestamp was missing.
+// Each 400 names the field and the fields allowed there, and applies nothing.
+func TestEvalTicksRejectsUnknownFields(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", gtZero)
+	r := web.NewRouter(slog.New(slog.DiscardHandler))
+	NewController(h.eng).Register(r.Group("/eval"))
+
+	tests := []struct{ body, want string }{
+		{`{"ticks":[{"symbol":"EVAL:A","price":1,"timestamp":"2026-12-12T15:00:00Z","volume":5}]}`,
+			`ticks[0]: unknown field "volume"; a tick takes only symbol, price and timestamp`},
+		{`{"ticks":[{"symbol":"EVAL:A","price":1,"timestamp":"2026-12-12T15:00:00Z"},{"symbol":"EVAL:A","price":1,"ts":"2026-12-12T15:00:01Z"}]}`,
+			`ticks[1]: unknown field "ts"; a tick takes only symbol, price and timestamp`},
+		{`{"ticks":[{"Symbol":"EVAL:A","price":1,"timestamp":"2026-12-12T15:00:00Z"}]}`,
+			`ticks[0]: unknown field "Symbol"; a tick takes only symbol, price and timestamp`},
+		{`{"ticks":[{"symbol":"EVAL:A","price":1,"timestamp":"2026-12-12T15:00:00Z"}],"source":"replay"}`,
+			`body: unknown field "source"; the body takes only ticks, for example ` + tickExample},
+		{`[]`, `body: must be an object; send ` + tickExample},
+		{`{"ticks":{}}`, `ticks: must be a list; send ` + tickExample},
+		{`{"ticks":[1]}`, `ticks[0]: must be an object; for example {"symbol": "EVAL:A", "price": 1.0849, "timestamp": "2026-12-12T15:00:00.120Z"}`},
+		{`{"ticks":[null]}`, `ticks[0]: must be an object; for example {"symbol": "EVAL:A", "price": 1.0849, "timestamp": "2026-12-12T15:00:00.120Z"}`},
+		{`{"ticks":[{"symbol":7,"price":1,"timestamp":"2026-12-12T15:00:00Z"}]}`, `ticks[0].symbol: must be a string; for example "EVAL:A"`},
+		{`{"ticks":[{"symbol":"EVAL:A","price":"1.5","timestamp":"2026-12-12T15:00:00Z"}]}`, `ticks[0].price: must be a number; for example 1.0849`},
+	}
+	for _, tt := range tests {
+		if code, out := postTo(r, "/eval/ticks", tt.body); code != 400 || out["error"] != tt.want {
+			t.Errorf("body %s:\n got %d %q\nwant 400 %q", tt.body, code, out["error"], tt.want)
+		}
+	}
+	if n := len(h.alertsOf("u1")); n != 0 {
+		t.Fatalf("alerts after the 400s = %d, want 0: a 400 applies nothing", n)
+	}
+}
