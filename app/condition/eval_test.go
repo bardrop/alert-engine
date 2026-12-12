@@ -174,3 +174,43 @@ func TestStepValues(t *testing.T) {
 		t.Fatalf("values = %v", values)
 	}
 }
+
+// Rebase moves the cross baseline and fires nothing. It leaves Last alone,
+// so a level that is true now still fires on the next Step: a warm-up must
+// never swallow an alert.
+func TestRebaseFiresNothingAndKeepsLevels(t *testing.T) {
+	c := mustParse(t, `{"all":[{"left":{"price":{}},"op":"crosses_above","right":{"value":5}},`+
+		`{"left":{"price":{}},"op":"gt","right":{"value":5}}]}`)
+	var st State
+	prices(c, &st, 1) // below: the cross baseline is 1
+	c.Rebase(&env{price: 9}, &st)
+	if st.Last || st.FireSeq != 0 {
+		t.Fatalf("state after Rebase = %+v, want nothing fired", st)
+	}
+	if got := prices(c, &st, 9); !equal(got, []bool{false}) {
+		t.Fatalf("fired = %v, want [false]: the cross is judged from 9", got)
+	}
+
+	level := mustParse(t, `{"left":{"price":{}},"op":"gt","right":{"value":5}}`)
+	var lst State
+	level.Rebase(&env{price: 9}, &lst)
+	if got := prices(level, &lst, 9); !equal(got, []bool{true}) {
+		t.Fatalf("fired = %v, want [true]: a true level fires on the next Step", got)
+	}
+}
+
+// Recheck judges levels on the new values but holds every cross false.
+func TestRecheckHoldsCrosses(t *testing.T) {
+	cross := mustParse(t, `{"left":{"price":{}},"op":"crosses_above","right":{"value":5}}`)
+	var st State
+	prices(cross, &st, 1)
+	if fired, _ := cross.Recheck(&env{price: 9}, &st); fired {
+		t.Fatal("a cross fired on a Recheck")
+	}
+	level := mustParse(t, `{"left":{"price":{}},"op":"gt","right":{"value":5}}`)
+	var lst State
+	prices(level, &lst, 1)
+	if fired, _ := level.Recheck(&env{price: 9}, &lst); !fired {
+		t.Fatal("a level that became true did not fire on a Recheck")
+	}
+}

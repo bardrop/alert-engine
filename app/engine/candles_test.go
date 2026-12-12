@@ -19,11 +19,19 @@ type fakeHistory struct {
 	mu      sync.Mutex
 	candles map[string][]market.Candle // by symbol + " " + interval
 	calls   int
-	busy    int   // the first calls fail with a 429
-	err     error // when set, every call fails with it
+	busy    int           // the first calls fail with a 429
+	err     error         // when set, every call fails with it
+	gate    chan struct{} // when set, calls wait until it is closed
 }
 
-func (f *fakeHistory) TimeSeries(_ context.Context, symbol, interval string, n int) ([]market.Candle, error) {
+func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
+	if f.gate != nil {
+		select {
+		case <-f.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -487,5 +495,103 @@ func TestWarmUpGivesUp(t *testing.T) {
 	time.Sleep(600 * time.Millisecond) // more tries would come within this
 	if n := h.hist.callCount(); n != maxWarmTries {
 		t.Fatalf("calls = %d, want %d", n, maxWarmTries)
+	}
+}
+
+// waitClose returns once a candle of symbol with this close is saved.
+func (h *harness) waitClose(symbol string, close float64) {
+	h.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.sync()
+		var n int
+		if err := h.conn.QueryRow(`SELECT COUNT(*) FROM candles WHERE symbol = ? AND close = ?`, symbol, close).Scan(&n); err != nil {
+			h.t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("no candle of %s closed at %v saved", symbol, close)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func sma2CrossAbove(name, symbol string, above int) string {
+	return fmt.Sprintf(`{"name":%q,"symbols":[%q],"condition":
+		{"left":{"indicator":{"name":"sma","interval":"1min","time_period":2}},"op":"crosses_above","right":{"value":%d}}}`, name, symbol, above)
+}
+
+// A late price that corrects a closed candle closes no candle, so a cross is
+// held false there, and judged from the corrected values on. A real cross on
+// a closing tick later still fires.
+func TestCorrectionIsNotACross(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", sma2CrossAbove("cross4", "XYZ", 4))
+	h.live("XYZ", 1, "15:00:00", "15:00:10")
+	h.live("XYZ", 2, "15:01:00", "15:01:10") // closes 15:00 at 1
+	h.live("XYZ", 3, "15:02:00", "15:02:10") // closes 15:01 at 2: sma 1.5
+	h.live("XYZ", 8, "15:01:00", "15:02:20") // late: 15:01 closes at 8, sma 4.5
+	h.live("XYZ", 1, "15:03:00", "15:03:10") // closes 15:02 at 3: sma 5.5, no cross from 4.5
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts = %+v, want none: the sma passed 4 only through a correction", as)
+	}
+	h.live("XYZ", 1, "15:04:00", "15:04:10") // closes 15:03 at 1: sma 2
+	h.live("XYZ", 9, "15:05:00", "15:05:10") // closes 15:04 at 1: sma 1
+	h.live("XYZ", 9, "15:06:00", "15:06:10") // closes 15:05 at 9: sma 5, a real cross
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 1 || !as[0].TriggeredAt.Equal(at("15:06:10")) {
+		t.Fatalf("alerts = %+v, want one at 15:06:10", as)
+	}
+}
+
+// A warm-up replaces the history under a rule. The values jump, but nothing
+// crossed on a closing tick: a cross is judged from the warm values on.
+func TestWarmUpIsNotACross(t *testing.T) {
+	h := newHarness(t)
+	h.hist.gate = make(chan struct{})
+	h.hist.candles = map[string][]market.Candle{"XYZ 1min": {
+		{Start: at("15:00:00"), Close: 20}, {Start: at("15:01:00"), Close: 20}}}
+	h.rule("u1", sma2CrossAbove("cross10", "XYZ", 10))
+	h.live("XYZ", 1, "15:00:00", "15:00:10")
+	h.live("XYZ", 1, "15:01:00", "15:01:10") // closes 15:00 at 1
+	h.live("XYZ", 1, "15:02:00", "15:02:10") // closes 15:01 at 1: sma 1
+	h.sync()
+	close(h.hist.gate) // the warm-up arrives: sma 20
+	h.waitClose("XYZ", 20)
+	h.live("XYZ", 1, "15:02:00", "15:02:30") // closes nothing
+	h.sync()
+	if as := h.alertsOf("u1"); len(as) != 0 {
+		t.Fatalf("alerts = %+v, want none: the sma passed 10 only through the warm-up", as)
+	}
+}
+
+// A restart rebuilds each indicator from the saved candles, at most
+// maxCandles of them. The running engine must compute on the same candles,
+// or an EMA(800), which remembers every candle it saw, reads differently
+// after a restart and can cross on a tick that closes nothing.
+func TestLongHistoryMatchesARestart(t *testing.T) {
+	spec := condition.IndicatorSpec{Name: "ema", Interval: "1min", Output: "ema", Params: map[string]string{"time_period": "800"}}
+	sr := &series{interval: "1min", d: time.Minute, inds: map[string]*instance{}}
+	if err := sr.ensure(spec); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxCandles + 500 {
+		price := 100.0
+		if i < 500 {
+			price = 200 // the oldest candles: a restart no longer has them
+		}
+		sr.push(candle{start: at("00:00:00").Add(time.Duration(i) * time.Minute), close: price})
+	}
+	restored, err := newInstance(spec, sr.closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := sr.inds[instanceKey(spec)].ind.Value("ema")
+	want, _ := restored.ind.Value("ema")
+	if got != want {
+		t.Fatalf("running ema %v, after a restart %v: want the same", got, want)
 	}
 }

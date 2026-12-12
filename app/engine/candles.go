@@ -114,17 +114,22 @@ func (sr *series) correct(bucket, m time.Time, price float64) bool {
 	return true
 }
 
-// push appends a closed candle and feeds it to the indicators.
+// push appends a closed candle and feeds it to the indicators. Past
+// maxCandles the oldest candle goes, and the indicators are rebuilt on what
+// is kept: a restart rebuilds them from the saved candles, so the running
+// ones must not remember more, or an EMA would read differently after it.
 func (sr *series) push(c candle) {
 	sr.closed = append(sr.closed, c)
+	sr.added = append(sr.added, c)
 	if len(sr.closed) > maxCandles {
 		sr.closed = sr.closed[len(sr.closed)-maxCandles:]
 		sr.trimmed = true
+		sr.rebuild()
+		return
 	}
 	for _, in := range sr.inds {
 		in.ind.Add(c.close)
 	}
-	sr.added = append(sr.added, c)
 }
 
 // ensure adds an indicator instance for spec, replaying the history so it

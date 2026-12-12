@@ -245,10 +245,18 @@ func (r ruleRemoved) apply(e *Engine, _ *batch) {
 	delete(e.slots, r.ID)
 }
 
+// apply replaces the history with the API's. The indicators jump, but no
+// candle closed: each rule on the symbol judges its next cross from the new
+// values (Rebase), so a warm-up never fires a cross by itself.
 func (w warmUp) apply(e *Engine, b *batch) {
 	s := e.symbol(w.symbol)
 	s.ensureSeries(w.interval).warm(w.candles)
 	b.touchSymbol(s)
+	env := streamEnv{s}
+	for _, sl := range s.slots {
+		sl.rule.Parsed.Rebase(env, &sl.st)
+		b.touchSlot(sl)
+	}
 	e.log.Info("warmed up", "symbol", w.symbol, "interval", w.interval, "candles", len(w.candles))
 }
 
@@ -289,8 +297,8 @@ func (e *Engine) checkEval(ticks []Tick) error {
 
 // tick updates the symbol and checks only the rules on that symbol. A price
 // for an older minute than the newest one is late: it corrects a closed
-// candle but is not the current price, and the rules are checked only if it
-// changed the candles.
+// candle but is not the current price. The rules are rechecked only if it
+// changed the candles, with crosses held false, as no candle closed.
 func (e *Engine) tick(t Tick, b *batch) {
 	s := e.symbol(t.Symbol)
 	m := t.minute()
@@ -309,8 +317,12 @@ func (e *Engine) tick(t Tick, b *batch) {
 	}
 	env := streamEnv{s}
 	detected := time.Now().UTC()
+	check := (*condition.Condition).Step
+	if late {
+		check = (*condition.Condition).Recheck
+	}
 	for _, sl := range s.slots {
-		fired, values := sl.rule.Parsed.Step(env, &sl.st)
+		fired, values := check(sl.rule.Parsed, env, &sl.st)
 		b.touchSlot(sl)
 		if !fired {
 			continue
