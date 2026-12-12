@@ -32,6 +32,15 @@ func TestListSearch(t *testing.T) {
 	}
 }
 
+// A symbol a rule can't hold (a space or a comma: the feed and /quotes take
+// comma lists) is never offered.
+func TestListSearchOffersOnlySymbolsARuleTakes(t *testing.T) {
+	l := NewList([]string{"CYBR", "CYBR B", "CYBR,X", "CYBR\tT"})
+	if got := l.Search("cybr", 10); !slices.Equal(got, []string{"CYBR"}) {
+		t.Fatalf("Search = %q, want only CYBR", got)
+	}
+}
+
 // The shortest are found wherever they sit among many longer matches.
 func TestListSearchKeepsTheShortest(t *testing.T) {
 	var symbols []string

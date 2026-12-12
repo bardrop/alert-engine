@@ -28,11 +28,13 @@ type entry struct {
 }
 
 // NewList returns a List of symbols. Blanks, repeats and symbols with a line
-// break (which the disk copy can't hold) are dropped.
+// break (which the disk copy can't hold), a space, a tab or a comma (which a
+// rule can't hold: the feed and /quotes take comma lists) are dropped. About
+// 65 of Twelve Data's symbols hold a space, such as "CYBR B".
 func NewList(symbols []string) *List {
 	entries := make([]entry, 0, len(symbols))
 	for _, s := range symbols {
-		if s != "" && !strings.ContainsAny(s, "\r\n") {
+		if s != "" && !strings.ContainsAny(s, "\r\n \t,") {
 			entries = append(entries, entry{lower: strings.ToLower(s), exact: s})
 		}
 	}
