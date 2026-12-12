@@ -24,8 +24,7 @@ const (
 	// new rule wakes it at once.
 	passEvery = 5 * time.Minute
 	// catchUp is how many candles before the last one the worker fetches,
-	// to catch up after downtime. 30 is the default backtest's, so the two
-	// share cached responses.
+	// to catch up after downtime.
 	catchUp = 30
 	// closeMargin is how long after a candle's expected close the worker
 	// fetches it; more than an hour, to cover a daylight saving shift.

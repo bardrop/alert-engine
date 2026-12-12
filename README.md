@@ -1,0 +1,113 @@
+# Alert engine
+
+Traders set rules on the live market. The engine checks them on every tick (stream rules) or on every closed daily candle (daily rules), and stores each firing exactly once, also across `kill -9`.
+
+- **Live:** https://bardrop-alert-engine.fly.dev. The UI is at `/` and the API description at [`/openapi.json`](https://bardrop-alert-engine.fly.dev/openapi.json).
+- **Design:** [docs/DESIGN.md](docs/DESIGN.md) has the decisions and the reasons behind them.
+
+## Run it
+
+Go 1.26+. No CGO: SQLite is the pure-Go `modernc.org/sqlite`.
+
+```sh
+export TWELVEDATA_API_KEY=...   # REST + WebSocket key
+export EVAL_TOKEN=...           # bearer token for POST /eval/ticks
+go run . serve                  # or `make run`, which reads .env
+```
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8080` | HTTP port |
+| `DB_PATH` | `data/engine.db` | SQLite file (WAL) |
+| `TWELVEDATA_API_KEY` | none | without it: no live feed and no daily data; `/eval/ticks` still works |
+| `EVAL_TOKEN` | none | without it: `/eval/ticks` refuses every request |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+
+```sh
+make test     # go test -race ./...
+make lint     # gofmt + golangci-lint (default settings)
+go run . loadtest --url http://localhost:8080 --token "$EVAL_TOKEN"   # level 5 numbers
+python3 evals/run_evals.py --url http://localhost:8080                 # public evals (task repo)
+fly deploy    # one machine, a volume at /data, restart policy "always"
+```
+
+## Levels
+
+| Level | Status | How |
+| --- | --- | --- |
+| 1 Daily data | done | `backtest` replays closed daily candles; indicators come from their API endpoints with the rule's params; `all`/`any` to any depth. |
+| 2 Stream | done | One WebSocket for all symbols. Price rules fire once per crossing. |
+| 3 Restart | done | Alerts and rule state commit in one SQLite transaction. After `kill -9` the machine is back in about 1 s and resubscribes at once. |
+| 4 Stream indicators | done | Candles built from ticks; `sma ema rsi macd bbands roc` updated in O(1) per candle; warm-up from `/time_series`. A live check matched the API to 5 decimals (BTC/USD 1min rsi, macd, bbands). |
+| 5 Stream at scale | done | A tick touches only its own symbol's rules. Numbers below. |
+| 6 Fundamentals | done | `{"field": "<endpoint>.<path>"}` over 22 endpoints; a missing path makes the comparison false. |
+| 7 Daily under load | done | A worker fetches each symbol once for all its rules, and again only when a new daily candle may have closed. Its own credit budget. |
+| 8 News and earnings | see below | Earnings through `field` work (`earnings.earnings.0.surprise_prc`). |
+| 9 UI | done | `/`: guided rule builder with a JSON tab, active rules with backtest and delete, alerts feed every 2 s. |
+
+Public evals against the live URL: validation 8/8, crud 5/5, stream 9/9, restart 3/3, daily 13/13, fundamentals 3/3.
+
+## How rules are found for a tick
+
+- **One owner.** A single goroutine (the engine loop) owns all rule and market state. No locks on the hot path.
+- **One door.** WebSocket ticks, `/eval/ticks`, and rule changes all reach the loop as events on one bounded channel. `/eval/ticks` goes through the same code as live ticks.
+- **Index by symbol.** The engine keeps `symbol → its candles, indicators and rule slots`. A tick does one map lookup, updates that symbol's candles, and steps only that symbol's rules. Its cost does not depend on how many rules other symbols have.
+- **Shared indicators.** One indicator instance per (symbol, interval, name, params) serves every rule that reads it.
+- **Batches.** The loop takes one event, drains up to 1,000 more that are waiting, applies them in order, and commits once. Quiet: one tick per commit, low latency. Busy: one commit per thousand ticks.
+- **Daily rules** are not on the tick path. The daily worker groups them by symbol.
+
+## How duplicate alerts are prevented
+
+- **Fire on the change.** Each (rule, symbol) keeps its state: the last result, the previous values a cross compares against, and a fire count. A rule fires when its condition goes from false to true.
+- **Fixed IDs.** `alert_id` is `<rule_id>:<symbol>:<fire_count>` on the stream and `<rule_id>:<symbol>:<candle date>` for daily rules. It is the table's primary key, so a firing cannot be stored twice.
+- **One transaction.** Alerts are written in the same SQLite transaction as the state that produced them (WAL, `synchronous=FULL`). After a crash, either both are on disk or neither is.
+- **Fail-stop.** If a commit fails, the process exits and restarts from the last commit, so memory never runs ahead of disk.
+- **Acknowledge after commit.** `/eval/ticks` replies only after its ticks and alerts are stored. A request is all or nothing.
+- **Deleted rules stay silent.** The stream loop removes a rule in order with ticks. The daily worker checks inside its transaction that the rule still exists.
+
+## How credits are spent
+
+The plan gives 610 credits a minute. Three users share them, each with its own limiter of **200 a minute**, so none can starve another, and 10 stay spare:
+
+| Budget | Spends on |
+| --- | --- |
+| Stream warm-ups | One `/time_series` call (500 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
+| Daily worker | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 65 min), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
+| Backtests | `symbols × (1 + indicators + endpoints)` per request, at most 100 (else `400` with the count). Responses are cached for 10 minutes. |
+
+On `429` the client marks the minute as spent and waits for the next minute before it retries (at most twice). It never retries right away.
+
+## Level 5: load numbers
+
+Pending: filled in from `go run . loadtest`.
+
+## Level 8: news
+
+Pending.
+
+## Choices worth knowing
+
+- **Tick time.** Twelve Data WebSocket timestamps for crypto and forex are the start of the current minute (measured: the lag equals the seconds past the minute). So a live tick's time is its arrival time. `/eval/ticks` uses the timestamp you send.
+- **Closed candles only.** A daily candle counts once its day is over in the exchange time zone.
+- **New daily rule.** It fires at once if its condition holds on the last closed candle. `triggered_at` is that candle's date at 00:00 UTC. Crosses need the day before, as always.
+- **Backtest.** The day before the window only sets the starting state, so a condition that is already true on day 1 does not fire.
+- **Limits.** 1,000 symbols per rule; 8 MB per request body. Errors are `{"error": "..."}` and say what to fix.
+
+## Code layout
+
+```
+main.go                 calls cmd.Execute; no logic
+cmd/                    cobra run modes: serve, loadtest
+app/condition/          rule language: parse, operand and operator registries, Step
+app/rule/               rules CRUD; tells listeners (engine, daily worker) about changes
+app/engine/             stream: single-writer loop, candles, indicators, state, /eval/ticks
+app/indicator/          incremental indicators (one file each)
+app/market/             Twelve Data: REST client, credit limiter, WebSocket stream
+app/daily/              backtest service, live daily worker
+app/alert/              alerts store and API
+app/ui/                 the page at / and /openapi.json
+internal/db/            SQLite open + schema
+internal/web/           gin router, middleware, JSON errors, time formats
+```
+
+**Adding things.** A new operand is one file in `app/condition` plus one line in its registry. A new operator is one line in the operator table. A new stream indicator is one file in `app/indicator` plus one registry line. A new data source emits ticks into the engine (`engine.Live`) or implements `daily.Source`.

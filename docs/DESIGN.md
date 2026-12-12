@@ -149,7 +149,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
 
 ## 11. Daily path (levels 1, 6, 7, 8)
 
-- **REST client.** All calls go through one credit limiter: 610 per wall-clock minute. On `429`, it waits for the next minute and does not retry right away.
+- **REST client.** Every call goes through a credit limiter per wall-clock minute. Stream warm-ups, the daily worker and backtests each get their own 200 a minute (610 in all, 10 spare), so none can starve another. On `429`, the client waits for the next minute and does not retry right away.
 - **Backtest** (`GET .../backtest?days=N`):
   - Fetch the daily `time_series` (closed candles only: today's open candle is dropped). Fetch each daily indicator from its API endpoint with the same params, and each `field` endpoint once.
   - Evaluate day by day in date order. The day before the window only sets the starting state and emits nothing.
@@ -159,7 +159,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
   - **After that,** the worker evaluates each new closed candle in date order, and catches up on missed days after downtime.
   - **No full-window replay for live alerts.** A `field` is today's value, so a replay would apply it to past days and could add or drop firings.
   - **Backtest stays a pure replay,** because the README says a `field` is the same for every day of its window.
-- **Credits.** Cache per (symbol, endpoint, params, day). Fundamentals are refreshed at most once a day.
+- **Credits.** The worker fetches each symbol once for all its daily rules (time series, each distinct indicator, each fundamentals endpoint) and holds it. It fetches again only when a new daily candle may have closed (the next exchange midnight plus 65 minutes), when the data is a day old, or when a new rule reads something it does not hold. Backtests cost `symbols × (1 + indicators + endpoints)`, at most 100 per request, and responses are cached for 10 minutes.
 
 ## 12. Storage (SQLite, WAL, pure-Go driver `modernc.org/sqlite`)
 

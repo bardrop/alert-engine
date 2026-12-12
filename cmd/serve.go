@@ -18,6 +18,7 @@ import (
 	"github.com/bardrop/alert-engine/app/engine"
 	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
+	"github.com/bardrop/alert-engine/app/ui"
 	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
 )
@@ -50,11 +51,11 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// The plan allows 610 credits a minute. Stream warm-ups get 200 of them
-	// and daily data (backtests and the daily worker) 400, so neither can
-	// starve the other; 10 stay free.
+	// The plan allows 610 credits a minute. Stream warm-ups, the daily worker
+	// and backtests get 200 each, so none can starve another; 10 stay free.
 	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
-	client := market.NewClient("", cfg.APIKey, market.NewLimiter(400), log)
+	backtests := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
+	dailyData := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callback closes over eng, which is set right after.
@@ -63,8 +64,7 @@ func serve(ctx context.Context, cfg config) error {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: ts})
 	}, log)
 	eng = engine.New(conn, stream, warmUps, log)
-	days := daily.NewService(client)
-	worker := daily.NewWorker(days, conn, log)
+	worker := daily.NewWorker(daily.NewService(dailyData), conn, log)
 	rules := rule.NewService(rule.NewRepository(conn), eng, worker)
 	all, err := rules.All(ctx)
 	if err != nil {
@@ -79,9 +79,10 @@ func serve(ctx context.Context, cfg config) error {
 
 	router := web.NewRouter(log)
 	rule.NewController(rules).Register(&router.RouterGroup)
-	daily.NewController(rules, days).Register(&router.RouterGroup)
+	daily.NewController(rules, daily.NewService(backtests)).Register(&router.RouterGroup)
 	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
 	engine.NewController(eng).Register(router.Group("/eval", web.BearerAuth(cfg.EvalToken)))
+	ui.NewController().Register(&router.RouterGroup)
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           router,
