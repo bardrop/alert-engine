@@ -1,0 +1,10 @@
+.env
+.git
+.plan
+.superpowers
+ai-transcripts
+bin
+data
+*.db
+*.db-wal
+*.db-shm
