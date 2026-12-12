@@ -51,7 +51,8 @@ func serve(ctx context.Context, cfg config) error {
 	defer func() { _ = conn.Close() }()
 
 	// The plan allows 610 credits a minute. Stream warm-ups get 200 of them
-	// and daily data 400, so neither can starve the other; 10 stay free.
+	// and daily data (backtests and the daily worker) 400, so neither can
+	// starve the other; 10 stay free.
 	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
 	client := market.NewClient("", cfg.APIKey, market.NewLimiter(400), log)
 
@@ -62,7 +63,9 @@ func serve(ctx context.Context, cfg config) error {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: ts})
 	}, log)
 	eng = engine.New(conn, stream, warmUps, log)
-	rules := rule.NewService(rule.NewRepository(conn), eng)
+	days := daily.NewService(client)
+	worker := daily.NewWorker(days, conn, log)
+	rules := rule.NewService(rule.NewRepository(conn), eng, worker)
 	all, err := rules.All(ctx)
 	if err != nil {
 		return err
@@ -70,10 +73,13 @@ func serve(ctx context.Context, cfg config) error {
 	if err := eng.Load(ctx, all); err != nil {
 		return err
 	}
+	if err := worker.Load(ctx, all); err != nil {
+		return err
+	}
 
 	router := web.NewRouter(log)
 	rule.NewController(rules).Register(&router.RouterGroup)
-	daily.NewController(rules, daily.NewService(client)).Register(&router.RouterGroup)
+	daily.NewController(rules, days).Register(&router.RouterGroup)
 	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
 	engine.NewController(eng).Register(router.Group("/eval", web.BearerAuth(cfg.EvalToken)))
 	srv := &http.Server{
@@ -86,8 +92,9 @@ func serve(ctx context.Context, cfg config) error {
 	g.Go(func() error { return eng.Run(ctx) })
 	if cfg.APIKey != "" {
 		g.Go(func() error { return stream.Run(ctx) })
+		g.Go(func() error { return worker.Run(ctx) })
 	} else {
-		log.Warn("TWELVEDATA_API_KEY is not set: no live feed, only /eval/ticks")
+		log.Warn("TWELVEDATA_API_KEY is not set: no live feed or daily rules, only /eval/ticks")
 	}
 	g.Go(func() error {
 		log.Info("listening", "addr", srv.Addr)

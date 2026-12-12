@@ -1,0 +1,239 @@
+package daily
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"maps"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bardrop/alert-engine/app/alert"
+	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/market"
+	"github.com/bardrop/alert-engine/app/rule"
+	"github.com/bardrop/alert-engine/internal/db"
+)
+
+// testNow is a Saturday: the fixture's last closed AAPL candle is Friday
+// 2026-12-11 (close 338.64999), and no newer one can close before Sunday.
+var testNow = time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+// countingSource counts the API calls by endpoint.
+type countingSource struct {
+	Source
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (c *countingSource) count(endpoint string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls[endpoint]++
+}
+
+func (c *countingSource) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
+	c.count("time_series")
+	return c.Source.TimeSeries(ctx, symbol, interval, n)
+}
+
+func (c *countingSource) Indicator(ctx context.Context, symbol, name, interval string, params map[string]string, n int) ([]market.Point, error) {
+	c.count(name)
+	return c.Source.Indicator(ctx, symbol, name, interval, params, n)
+}
+
+func (c *countingSource) Fundamentals(ctx context.Context, endpoint, symbol string) (any, error) {
+	c.count(endpoint)
+	return c.Source.Fundamentals(ctx, endpoint, symbol)
+}
+
+type workerHarness struct {
+	t      *testing.T
+	conn   *sql.DB
+	rules  *rule.Service
+	worker *Worker
+	src    *countingSource
+}
+
+// newWorkerHarness boots a worker on the database at path, as the server does.
+func newWorkerHarness(t *testing.T, path string) *workerHarness {
+	t.Helper()
+	conn, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	src := &countingSource{Source: loadFixture(t), calls: map[string]int{}}
+	w := NewWorker(NewService(src), conn, slog.New(slog.DiscardHandler))
+	w.now = func() time.Time { return testNow }
+	rules := rule.NewService(rule.NewRepository(conn), w)
+	all, err := rules.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Load(context.Background(), all); err != nil {
+		t.Fatal(err)
+	}
+	return &workerHarness{t: t, conn: conn, rules: rules, worker: w, src: src}
+}
+
+// create adds a daily AAPL rule: earningsBeat and cmp must both hold.
+func (h *workerHarness) create(name, cmp string) rule.Rule {
+	h.t.Helper()
+	body := `{"name":"` + name + `","symbols":["AAPL"],"condition":{"all":[` + earningsBeat + `,` + cmp + `]}}`
+	r, err := h.rules.Create(context.Background(), "u1", []byte(body))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return r
+}
+
+func (h *workerHarness) pass() {
+	h.t.Helper()
+	h.worker.pass(context.Background())
+}
+
+func (h *workerHarness) alerts() []alert.Alert {
+	h.t.Helper()
+	as, err := alert.NewRepository(h.conn).Since(context.Background(), "u1", time.Time{}, 1000)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return as
+}
+
+// earningsBeat is true for AAPL (surprise 6.06%); its field makes a rule daily.
+const earningsBeat = `{"left":{"field":"earnings.earnings.0.surprise_prc"},"op":"gt","right":{"value":0}}`
+
+const priceAbove0 = `{"left":{"price":{}},"op":"gt","right":{"value":0}}`
+
+func TestWorkerFiresOnceOnTheLastClosedCandle(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	r := h.create("d", priceAbove0)
+	h.pass()
+	h.pass()
+	as := h.alerts()
+	if len(as) != 1 {
+		t.Fatalf("alerts = %+v, want 1", as)
+	}
+	a := as[0]
+	if a.ID != r.ID+":AAPL:2026-12-11" || !a.TriggeredAt.Equal(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)) || !a.DetectedAt.Equal(testNow) {
+		t.Fatalf("alert = %+v, want the 2026-12-11 candle detected at %v", a, testNow)
+	}
+	if a.Values["price"] != 338.64999 || a.Values["earnings.earnings.0.surprise_prc"] != 6.06 {
+		t.Fatalf("values = %v", a.Values)
+	}
+}
+
+func TestWorkerNewRuleCrossesOnlyOnTheLastCandle(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	// AAPL closed 341.43 on 2026-12-10 and 338.65 on 2026-12-11.
+	r := h.create("crossed", `{"left":{"price":{}},"op":"crosses_below","right":{"value":340}}`)
+	h.create("never", `{"left":{"price":{}},"op":"crosses_above","right":{"value":1}}`)
+	h.pass()
+	as := h.alerts()
+	if len(as) != 1 || as[0].ID != r.ID+":AAPL:2026-12-11" {
+		t.Fatalf("alerts = %+v, want only the cross below 340 on 2026-12-11", as)
+	}
+}
+
+func TestWorkerCatchesUpDayByDayAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	h := newWorkerHarness(t, path)
+	r := h.create("d", priceAbove0)
+	// The worker last evaluated 2026-12-08, when the condition was false.
+	if err := h.worker.repo.save(context.Background(), "AAPL", []update{{ruleID: r.ID, state: condition.State{LastDate: "2026-12-08"}}}); err != nil {
+		t.Fatal(err)
+	}
+	h2 := newWorkerHarness(t, path)
+	h2.pass()
+	as := h2.alerts()
+	if len(as) != 1 || as[0].ID != r.ID+":AAPL:2026-12-09" {
+		t.Fatalf("alerts = %+v, want one for 2026-12-09, the first candle after the stored state", as)
+	}
+}
+
+func TestWorkerRestartDoesNotRepeat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	h := newWorkerHarness(t, path)
+	h.create("d", priceAbove0)
+	h.pass()
+	h2 := newWorkerHarness(t, path)
+	h2.pass()
+	if n := len(h2.alerts()); n != 1 {
+		t.Fatalf("alerts after restart = %d, want 1", n)
+	}
+}
+
+func TestWorkerFetchesEachSymbolOnceForAllRules(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	const rsiAbove = `{"left":{"indicator":{"name":"rsi","interval":"1day","time_period":14}},"op":"gt","right":{"value":%d}}`
+	h.create("a", fmt.Sprintf(rsiAbove, 0))
+	h.pass()
+	h.create("b", fmt.Sprintf(rsiAbove, 10))
+	h.pass()
+	want := map[string]int{"time_series": 1, "rsi": 1, "earnings": 1}
+	if !maps.Equal(h.src.calls, want) {
+		t.Fatalf("API calls = %v, want %v: the second rule reads what the worker holds", h.src.calls, want)
+	}
+	if n := len(h.alerts()); n != 2 {
+		t.Fatalf("alerts = %d, want 2", n)
+	}
+
+	// Past the next possible close, the worker fetches again.
+	h.worker.now = func() time.Time { return testNow.Add(24 * time.Hour) }
+	h.pass()
+	if n := h.src.calls["time_series"]; n != 2 {
+		t.Fatalf("time_series calls = %d, want 2", n)
+	}
+	if n := len(h.alerts()); n != 2 {
+		t.Fatalf("alerts = %d, want still 2: no new candle", n)
+	}
+}
+
+func TestWorkerSkipsDeletedRules(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	r := h.create("d", priceAbove0)
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.pass()
+	// A rule deleted between its evaluation and the commit is skipped too.
+	gone := update{ruleID: r.ID, state: condition.State{LastDate: "2026-12-11"},
+		alerts: []alert.Alert{{ID: r.ID + ":AAPL:2026-12-11", UserID: "u1", RuleID: r.ID, Symbol: "AAPL"}}}
+	if err := h.worker.repo.save(context.Background(), "AAPL", []update{gone}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(h.alerts()); n != 0 {
+		t.Fatalf("alerts = %d, want 0", n)
+	}
+	var states int
+	if err := h.conn.QueryRow(`SELECT COUNT(*) FROM rule_state`).Scan(&states); err != nil || states != 0 {
+		t.Fatalf("rule_state rows = %d (%v), want 0", states, err)
+	}
+}
+
+func TestNextClose(t *testing.T) {
+	day := func(start time.Time) *series { return &series{candles: []market.Candle{{Start: start}}} }
+	nyFriday := time.Date(2026, 12, 11, 5, 0, 0, 0, time.UTC) // 00:00 in New York
+	tests := []struct {
+		name string
+		d    *series
+		now  time.Time
+		want time.Time
+	}{
+		{"crypto: the next day's candle", day(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)), testNow,
+			time.Date(2026, 12, 13, 1, 5, 0, 0, time.UTC)},
+		{"stock on a weekend: a day later", day(nyFriday), time.Date(2026, 12, 13, 7, 0, 0, 0, time.UTC),
+			time.Date(2026, 12, 14, 6, 5, 0, 0, time.UTC)},
+		{"no data", &series{}, testNow, testNow.Add(noDataRetry)},
+	}
+	for _, tt := range tests {
+		if got := nextClose(tt.d, tt.now); !got.Equal(tt.want) {
+			t.Errorf("%s: nextClose = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}

@@ -1,5 +1,5 @@
 // Package daily evaluates rules on closed daily candles: the backtest over
-// the last N trading days.
+// the last N trading days, and the worker that fires live daily rules.
 package daily
 
 import (
@@ -74,7 +74,7 @@ func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, e
 	g.SetLimit(symbolFetches)
 	for i, symbol := range r.Symbols {
 		g.Go(func() error {
-			data, err := s.load(ctx, r.Parsed, symbol, days+1)
+			data, err := s.load(ctx, symbol, days+1, r.Parsed.Indicators, r.Parsed.Fields)
 			if err != nil {
 				return err
 			}
@@ -88,23 +88,35 @@ func (s *Service) Backtest(ctx context.Context, r rule.Rule, days int) ([]Hit, e
 	return slices.Concat(perSymbol...), nil
 }
 
+// replay runs the condition over every candle; the first one only sets the
+// starting state.
 func replay(c *condition.Condition, symbol string, d *series) []Hit {
+	if len(d.candles) == 0 {
+		return nil
+	}
 	var st condition.State
+	c.Step(dayEnv{d, 0}, &st)
+	return stepFrom(c, symbol, d, &st, 1)
+}
+
+// stepFrom steps st over the candles from index from on, oldest first, and
+// returns the firings.
+func stepFrom(c *condition.Condition, symbol string, d *series, st *condition.State, from int) []Hit {
 	var hits []Hit
-	for i, candle := range d.candles {
-		fired, values := c.Step(dayEnv{d, i}, &st)
-		if fired && i > 0 {
-			hits = append(hits, Hit{Symbol: symbol, Date: candle.Date, Values: values})
+	for i := from; i < len(d.candles); i++ {
+		if fired, values := c.Step(dayEnv{d, i}, st); fired {
+			hits = append(hits, Hit{Symbol: symbol, Date: d.candles[i].Date, Values: values})
 		}
+		st.LastDate = d.candles[i].Date
 	}
 	return hits
 }
 
-// series is what a daily rule reads for one symbol.
+// series is what daily rules read for one symbol.
 type series struct {
 	candles    []market.Candle               // closed, oldest first
 	indicators map[string]map[string]float64 // spec key → date → value
-	fields     map[string]float64            // path → current value; absent = missing
+	docs       map[string]any                // fundamentals endpoint → response; nil = no data for this symbol
 }
 
 // dayEnv is the condition.Env of one candle of a series.
@@ -121,18 +133,19 @@ func (e dayEnv) Indicator(spec condition.IndicatorSpec) (float64, bool) {
 }
 
 func (e dayEnv) Field(path string) (float64, bool) {
-	v, ok := e.d.fields[path]
-	return v, ok
+	endpoint, _, _ := strings.Cut(path, ".")
+	return lookupField(e.d.docs[endpoint], path)
 }
 
-// load fetches n candles and everything the condition reads for symbol.
-func (s *Service) load(ctx context.Context, c *condition.Condition, symbol string, n int) (*series, error) {
+// load fetches symbol's last n closed daily candles, the indicators and the
+// fundamentals endpoints of fields: one call each, however many rules read them.
+func (s *Service) load(ctx context.Context, symbol string, n int, specs []condition.IndicatorSpec, fields []string) (*series, error) {
 	candles, err := s.src.TimeSeries(ctx, symbol, condition.DailyInterval, n)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", symbol, err)
 	}
-	d := &series{candles: candles, indicators: map[string]map[string]float64{}, fields: map[string]float64{}}
-	for _, spec := range c.Indicators {
+	d := &series{candles: candles, indicators: map[string]map[string]float64{}, docs: map[string]any{}}
+	for _, spec := range specs {
 		points, err := s.src.Indicator(ctx, symbol, spec.Name, spec.Interval, spec.Params, n)
 		if err != nil {
 			return nil, fmt.Errorf("%s %s: %w", symbol, spec.Name, err)
@@ -145,20 +158,16 @@ func (s *Service) load(ctx context.Context, c *condition.Condition, symbol strin
 		}
 		d.indicators[spec.Key()] = byDate
 	}
-	for endpoint, paths := range byEndpoint(c.Fields) {
+	for endpoint := range byEndpoint(fields) {
 		doc, err := s.src.Fundamentals(ctx, endpoint, symbol)
 		var apiErr *market.APIError
 		switch {
 		case errors.As(err, &apiErr):
-			continue // no such data for this symbol (an ETF has no earnings): its fields stay missing
+			doc = nil // no such data for this symbol (an ETF has no earnings): its fields are missing
 		case err != nil:
 			return nil, fmt.Errorf("%s %s: %w", symbol, endpoint, err)
 		}
-		for _, path := range paths {
-			if v, ok := lookupField(doc, path); ok {
-				d.fields[path] = v
-			}
-		}
+		d.docs[endpoint] = doc
 	}
 	return d, nil
 }
