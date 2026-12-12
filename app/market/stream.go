@@ -202,7 +202,6 @@ type message struct {
 const refused = "Twelve Data's price stream refused this symbol, so its rules get no live prices; " +
 	"it is asked again whenever the stream reconnects"
 
-
 // read delivers messages until a read fails or none arrives within
 // readTimeout (a silent connection is a dead one; heartbeats keep a live one
 // talking).
