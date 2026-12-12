@@ -30,7 +30,7 @@ func NewController(rules *rule.Service, svc *Service) *Controller {
 
 // Register adds the routes to g.
 func (c *Controller) Register(g *gin.RouterGroup) {
-	g.GET("/users/:user_id/rules/:rule_id/backtest", c.backtest)
+	g.GET("/users/:user_id/rules/:rule_id/backtest", web.AllowQuery("days"), c.backtest)
 }
 
 type hitJSON struct {

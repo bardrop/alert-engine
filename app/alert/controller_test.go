@@ -87,3 +87,34 @@ func TestSinceFormats(t *testing.T) {
 		t.Fatalf("triggered_at = %v", first["triggered_at"])
 	}
 }
+
+// ?rule_id=x used to return every alert: a parameter the endpoint does not
+// take, or one sent twice, is a 400.
+func TestAlertsQueryParameters(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	r := web.NewRouter(slog.New(slog.DiscardHandler))
+	NewController(NewRepository(conn)).Register(&r.RouterGroup)
+
+	tests := []struct {
+		query string
+		code  int
+		err   string
+	}{
+		{"since=2026-12-12T15:00:00Z&limit=5", 200, ""},
+		{"rule_id=r1", 400, `unknown query parameter "rule_id"; this endpoint takes since, limit`},
+		{"since=2026-12-12&since=2026-12-13", 400, `query parameter "since" is repeated; send it once`},
+	}
+	for _, tt := range tests {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/users/u1/alerts?"+tt.query, nil))
+		var out struct{ Error string }
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if w.Code != tt.code || out.Error != tt.err {
+			t.Errorf("?%s = %d %q, want %d %q", tt.query, w.Code, out.Error, tt.code, tt.err)
+		}
+	}
+}

@@ -34,6 +34,8 @@ func TestQuotesEndpoint(t *testing.T) {
 		{"too many", "symbols=" + manySymbols(21), 400, "list 1 to 20 symbols"},
 		{"space inside", "symbols=AA%20PL", 400, `AA PL\" is not a symbol`},
 		{"too long", "symbols=" + strings.Repeat("X", 33), 400, "is not a symbol"},
+		{"unknown parameter", "symbol=AAPL", 400, `unknown query parameter \"symbol\"; this endpoint takes symbols`},
+		{"repeated parameter", "symbols=AAPL&symbols=MSFT", 400, `query parameter \"symbols\" is repeated; send it once`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

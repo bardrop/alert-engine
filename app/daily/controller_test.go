@@ -90,3 +90,16 @@ func TestBacktestRefusalIs400(t *testing.T) {
 		t.Fatalf("refused = %d %v, want 400 with the API's reason", code, out)
 	}
 }
+
+func TestBacktestQueryParameters(t *testing.T) {
+	create, get := backtestAPI(t, loadFixture(t))
+	id := create(`{"name":"q","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"crosses_above","right":{"value":355}}}`)
+	for _, tt := range []struct{ query, err string }{
+		{"day=5", `unknown query parameter "day"; this endpoint takes days`},
+		{"days=5&days=10", `query parameter "days" is repeated; send it once`},
+	} {
+		if code, out := get("/users/u1/rules/" + id + "/backtest?" + tt.query); code != 400 || out["error"] != tt.err {
+			t.Errorf("?%s = %d %v, want 400 %q", tt.query, code, out, tt.err)
+		}
+	}
+}

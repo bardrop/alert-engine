@@ -24,7 +24,7 @@ func NewController(eng *Engine) *Controller { return &Controller{eng: eng} }
 
 // Register adds the routes to g.
 func (c *Controller) Register(g *gin.RouterGroup) {
-	g.POST("/ticks", c.ticks)
+	g.POST("/ticks", web.AllowQuery(), c.ticks)
 }
 
 type tickJSON struct {

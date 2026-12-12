@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -18,12 +19,10 @@ func TestEvalTicksEndpoint(t *testing.T) {
 	NewController(h.eng).Register(r.Group("/eval"))
 
 	post := func(body string) (int, map[string]any) {
-		req := httptest.NewRequest("POST", "/eval/ticks", bytes.NewBufferString(body))
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		var out map[string]any
-		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		return w.Code, out
+		return postTo(r, "/eval/ticks", body)
+	}
+	if code, out := postTo(r, "/eval/ticks?dry_run=1", `{"ticks":[]}`); code != 400 || out["error"] != `unknown query parameter "dry_run"; this endpoint takes none` {
+		t.Errorf("a query parameter: %d %v, want 400 naming it", code, out)
 	}
 
 	ok := `{"ticks":[{"symbol":"EVAL:A","price":1.0849,"timestamp":"2026-12-12T15:00:00.120Z"},
@@ -56,4 +55,13 @@ func TestEvalTicksEndpoint(t *testing.T) {
 	if code != 400 || !strings.Contains(out["error"].(string), "ticks[0]: EVAL:A timestamp 2026-12-12T15:00:00.100Z is before the previous tick") {
 		t.Fatalf("out of order: %d %v", code, out)
 	}
+}
+
+func postTo(h http.Handler, path, body string) (int, map[string]any) {
+	req := httptest.NewRequest("POST", path, bytes.NewBufferString(body))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
 }

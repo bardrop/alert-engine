@@ -20,9 +20,9 @@ func NewController(svc *Service) *Controller { return &Controller{svc: svc} }
 
 // Register adds the routes to g.
 func (c *Controller) Register(g *gin.RouterGroup) {
-	g.POST("/users/:user_id/rules", c.create)
-	g.GET("/users/:user_id/rules", c.list)
-	g.DELETE("/users/:user_id/rules/:rule_id", c.delete)
+	g.POST("/users/:user_id/rules", web.AllowQuery(), c.create)
+	g.GET("/users/:user_id/rules", web.AllowQuery(), c.list)
+	g.DELETE("/users/:user_id/rules/:rule_id", web.AllowQuery(), c.delete)
 }
 
 type ruleJSON struct {

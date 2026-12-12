@@ -25,7 +25,7 @@ func NewController(svc *Service) *Controller { return &Controller{svc: svc} }
 
 // Register adds the route to g.
 func (c *Controller) Register(g *gin.RouterGroup) {
-	g.GET("/quotes", c.list)
+	g.GET("/quotes", web.AllowQuery("symbols"), c.list)
 }
 
 type quoteJSON struct {

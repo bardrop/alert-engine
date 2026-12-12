@@ -22,7 +22,7 @@ func NewController(repo *Repository) *Controller { return &Controller{repo: repo
 
 // Register adds the routes to g.
 func (c *Controller) Register(g *gin.RouterGroup) {
-	g.GET("/users/:user_id/alerts", c.list)
+	g.GET("/users/:user_id/alerts", web.AllowQuery("since", "limit"), c.list)
 }
 
 type alertJSON struct {

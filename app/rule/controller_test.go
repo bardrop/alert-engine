@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -139,4 +140,27 @@ func listIDs(t *testing.T, h http.Handler, user string) []string {
 		ids = append(ids, r.(map[string]any)["rule_id"].(string))
 	}
 	return ids
+}
+
+// The rules routes take no query parameters: one sent is a 400, and the
+// request does nothing.
+func TestRulesRejectQueryParameters(t *testing.T) {
+	h, _ := newTestAPI(t)
+	body := `{"name":"q","symbols":["AAPL"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":1}}}`
+	_, out := do(t, h, "POST", "/users/u1/rules", body)
+	id, _ := out["rule_id"].(string)
+
+	for _, tt := range []struct{ method, path, body string }{
+		{"POST", "/users/u1/rules?dry_run=1", body},
+		{"GET", "/users/u1/rules?kind=daily", ""},
+		{"DELETE", "/users/u1/rules/" + id + "?force=1", ""},
+	} {
+		code, out := do(t, h, tt.method, tt.path, tt.body)
+		if code != 400 || !strings.Contains(out["error"].(string), "; this endpoint takes none") {
+			t.Errorf("%s %s = %d %v, want 400 naming the parameter", tt.method, tt.path, code, out)
+		}
+	}
+	if ids := listIDs(t, h, "u1"); len(ids) != 1 || ids[0] != id {
+		t.Fatalf("rules after the 400s = %v, want only %s", ids, id)
+	}
 }
