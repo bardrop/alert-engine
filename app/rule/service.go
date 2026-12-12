@@ -1,0 +1,143 @@
+package rule
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/bardrop/alert-engine/app/condition"
+)
+
+const (
+	maxSymbols   = 1000
+	maxNameBytes = 200
+)
+
+// Service validates and stores rules, then tells the listeners.
+type Service struct {
+	repo      *Repository
+	listeners []Listener
+}
+
+// NewService returns a Service. Listeners are told about every change after
+// it is stored.
+func NewService(repo *Repository, listeners ...Listener) *Service {
+	return &Service{repo: repo, listeners: listeners}
+}
+
+type createRequest struct {
+	Name      string          `json:"name"`
+	Symbols   []string        `json:"symbols"`
+	Condition json.RawMessage `json:"condition"`
+}
+
+// Create validates body and stores the rule. A bad body gives *ValidationError.
+func (s *Service) Create(ctx context.Context, userID string, body []byte) (Rule, error) {
+	var req createRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return Rule{}, &ValidationError{fmt.Sprintf(
+			`body is not valid JSON (%v); send {"name": "...", "symbols": ["EUR/USD"], "condition": {...}}`, err)}
+	}
+	x, err := validate(req)
+	if err != nil {
+		return Rule{}, err
+	}
+	x.ID = newID()
+	x.UserID = userID
+	x.CreatedAt = time.Now().UTC()
+	if err := s.repo.insert(ctx, x); err != nil {
+		return Rule{}, err
+	}
+	for _, l := range s.listeners {
+		l.RuleAdded(x)
+	}
+	return x, nil
+}
+
+func validate(req createRequest) (Rule, error) {
+	bad := func(format string, args ...any) (Rule, error) {
+		return Rule{}, &ValidationError{fmt.Sprintf(format, args...)}
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len(name) > maxNameBytes {
+		return bad(`name: must be 1 to %d characters; for example "EUR/USD above 1.085"`, maxNameBytes)
+	}
+	if len(req.Symbols) == 0 || len(req.Symbols) > maxSymbols {
+		return bad(`symbols: must list 1 to %d symbols; for example ["EUR/USD"]`, maxSymbols)
+	}
+	seen := make(map[string]bool, len(req.Symbols))
+	symbols := make([]string, len(req.Symbols))
+	for i, sym := range req.Symbols {
+		sym = strings.TrimSpace(sym)
+		switch {
+		case sym == "" || strings.ContainsAny(sym, " \t\n,"):
+			return bad(`symbols[%d]: %q is not a symbol; use a ticker such as "AAPL" or "EUR/USD"`, i, req.Symbols[i])
+		case seen[sym]:
+			return bad(`symbols[%d]: %q is listed twice; list each symbol once`, i, sym)
+		}
+		seen[sym] = true
+		symbols[i] = sym
+	}
+	parsed, err := condition.Parse(req.Condition)
+	if err != nil {
+		return Rule{}, &ValidationError{err.Error()}
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, req.Condition); err != nil {
+		return Rule{}, err
+	}
+	return Rule{
+		Name:      name,
+		Symbols:   symbols,
+		Condition: compact.Bytes(),
+		Parsed:    parsed,
+		Kind:      parsed.Kind,
+	}, nil
+}
+
+// List returns a user's rules, oldest first.
+func (s *Service) List(ctx context.Context, userID string) ([]Rule, error) {
+	return s.repo.byUser(ctx, userID)
+}
+
+// Get returns one of a user's rules, or ErrNotFound.
+func (s *Service) Get(ctx context.Context, userID, ruleID string) (Rule, error) {
+	rules, err := s.repo.byUser(ctx, userID)
+	if err != nil {
+		return Rule{}, err
+	}
+	for _, x := range rules {
+		if x.ID == ruleID {
+			return x, nil
+		}
+	}
+	return Rule{}, ErrNotFound
+}
+
+// Delete removes a user's rule, or returns ErrNotFound.
+func (s *Service) Delete(ctx context.Context, userID, ruleID string) error {
+	x, err := s.repo.delete(ctx, userID, ruleID)
+	if err != nil {
+		return err
+	}
+	for _, l := range s.listeners {
+		l.RuleRemoved(x)
+	}
+	return nil
+}
+
+// All returns every rule of every user; the evaluators load it at boot.
+func (s *Service) All(ctx context.Context) ([]Rule, error) {
+	return s.repo.all(ctx)
+}
+
+func newID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b) // crypto/rand.Read never fails
+	return "r_" + hex.EncodeToString(b)
+}

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -72,5 +73,12 @@ func TestUnknownRouteJSON404(t *testing.T) {
 	w := serve(newTestRouter(), http.MethodGet, "/nope", "")
 	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"error":`) {
 		t.Fatalf("unknown route = %d %s, want 404 JSON error", w.Code, w.Body.String())
+	}
+}
+
+func TestFormatTime(t *testing.T) {
+	ts := time.Date(2026, 12, 12, 19, 0, 0, 480_000_000, time.FixedZone("Dubai", 4*3600))
+	if got, want := FormatTime(ts), "2026-12-12T15:00:00.480Z"; got != want {
+		t.Fatalf("FormatTime = %q, want %q", got, want)
 	}
 }

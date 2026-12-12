@@ -1,0 +1,96 @@
+package rule
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/internal/web"
+)
+
+// Controller serves the rules API.
+type Controller struct{ svc *Service }
+
+// NewController returns a Controller over svc.
+func NewController(svc *Service) *Controller { return &Controller{svc: svc} }
+
+// Register adds the routes to g.
+func (c *Controller) Register(g *gin.RouterGroup) {
+	g.POST("/users/:user_id/rules", c.create)
+	g.GET("/users/:user_id/rules", c.list)
+	g.DELETE("/users/:user_id/rules/:rule_id", c.delete)
+}
+
+type ruleJSON struct {
+	RuleID    string          `json:"rule_id"`
+	Name      string          `json:"name"`
+	Symbols   []string        `json:"symbols"`
+	Condition json.RawMessage `json:"condition"`
+	Kind      condition.Kind  `json:"kind"`
+	CreatedAt string          `json:"created_at"`
+}
+
+func toJSON(x Rule) ruleJSON {
+	return ruleJSON{
+		RuleID:    x.ID,
+		Name:      x.Name,
+		Symbols:   x.Symbols,
+		Condition: x.Condition,
+		Kind:      x.Kind,
+		CreatedAt: web.FormatTime(x.CreatedAt),
+	}
+}
+
+func (c *Controller) create(ctx *gin.Context) {
+	body, err := io.ReadAll(ctx.Request.Body)
+	if err != nil {
+		web.Error(ctx, http.StatusRequestEntityTooLarge, "could not read the body: %v; send a smaller request", err)
+		return
+	}
+	x, err := c.svc.Create(ctx, ctx.Param("user_id"), body)
+	if err != nil {
+		writeErr(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusCreated, toJSON(x))
+}
+
+func (c *Controller) list(ctx *gin.Context) {
+	rules, err := c.svc.List(ctx, ctx.Param("user_id"))
+	if err != nil {
+		writeErr(ctx, err)
+		return
+	}
+	out := make([]ruleJSON, len(rules))
+	for i, x := range rules {
+		out[i] = toJSON(x)
+	}
+	ctx.JSON(http.StatusOK, gin.H{"rules": out})
+}
+
+func (c *Controller) delete(ctx *gin.Context) {
+	if err := c.svc.Delete(ctx, ctx.Param("user_id"), ctx.Param("rule_id")); err != nil {
+		writeErr(ctx, err)
+		return
+	}
+	ctx.Status(http.StatusNoContent)
+}
+
+func writeErr(ctx *gin.Context, err error) {
+	var verr *ValidationError
+	switch {
+	case errors.As(err, &verr):
+		web.Error(ctx, http.StatusBadRequest, "%s", verr.Reason)
+	case errors.Is(err, ErrNotFound):
+		web.Error(ctx, http.StatusNotFound, "rule %q not found for user %q; list the rules with GET /users/%s/rules",
+			ctx.Param("rule_id"), ctx.Param("user_id"), ctx.Param("user_id"))
+	default:
+		_ = ctx.Error(err)
+		web.Error(ctx, http.StatusInternalServerError, "internal error at %s", time.Now().UTC().Format(time.RFC3339))
+	}
+}

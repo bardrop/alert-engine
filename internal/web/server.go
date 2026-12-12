@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -32,4 +33,10 @@ func NewRouter(log *slog.Logger) *gin.Engine {
 // wrong and how to fix it, because people and AI agents both read it.
 func Error(c *gin.Context, status int, format string, args ...any) {
 	c.AbortWithStatusJSON(status, gin.H{"error": fmt.Sprintf(format, args...)})
+}
+
+// FormatTime writes API times: RFC 3339 in UTC with milliseconds, for example
+// 2026-12-12T15:00:00.480Z.
+func FormatTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }

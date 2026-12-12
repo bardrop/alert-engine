@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/bardrop/alert-engine/app/rule"
 	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
 )
@@ -45,7 +46,10 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
+	rules := rule.NewService(rule.NewRepository(conn))
+
 	router := web.NewRouter(log)
+	rule.NewController(rules).Register(&router.RouterGroup)
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           router,
