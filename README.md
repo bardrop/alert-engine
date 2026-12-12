@@ -92,6 +92,7 @@ The plan gives 610 credits a minute. Each user of the API has its own limiter, s
 No answer is paid for twice. All budgets but the warm-ups share one cache:
 - A reply is reused for 10 minutes, whichever budget fetched it. A backtest reuses what the daily worker fetched.
 - A request still in flight is shared. If 50 users backtest the same rule at once, they pay once. A caller that leaves does not fail the others.
+- A request spends its credit only while someone waits for it. If all callers leave before that, it stops, so asking and leaving at once cannot drain a budget. Once the credit is spent, the reply is cached even if all have left.
 - History lengths are rounded up to 31, 101 or 1,001 rows, so nearby lengths share one reply. The daily worker fetches 31, so a backtest of up to 30 days costs nothing while its data is fresh.
 - Warm-ups skip the cache: each one is read once, and at ~200 KB each they would only push out replies that get reused.
 - Press releases are never cached: news must stay fresh.

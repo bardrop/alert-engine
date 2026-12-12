@@ -377,8 +377,9 @@ func TestCallerThatLeavesDoesNotFailTheOthers(t *testing.T) {
 	})
 }
 
-// A request whose callers have all left still finishes and fills the cache:
-// its credit is spent anyway, so the next caller gets the response for free.
+// A request whose callers all leave after its credit is spent still finishes
+// and fills the cache: the credit is gone anyway, so the next caller gets the
+// response for free.
 func TestRequestEveryoneLeftStillFillsTheCache(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sleepUntil(fetchedAt)
@@ -396,6 +397,88 @@ func TestRequestEveryoneLeftStillFillsTheCache(t *testing.T) {
 		}
 		if n := api.count(); n != 1 {
 			t.Errorf("%d requests, want 1: the response no one waited for should be cached", n)
+		}
+	})
+}
+
+// A request whose callers all leave while it waits for a credit stops: it
+// would spend the credit for no one, and callers that ask and leave at once
+// could drain the budget.
+func TestRequestEveryoneLeftBeforeItsCreditSpendsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}}
+		c := newTestClient(t, 1, api)
+		if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 2); err != nil { // spends this minute's credit
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second) // before the next minute
+		defer cancel()
+		if _, err := c.TimeSeries(ctx, "AAPL", "1day", 2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want the deadline", err)
+		}
+		time.Sleep(2 * time.Minute)
+		if n := api.count(); n != 1 {
+			t.Errorf("%d requests, want 1: no one waited for the second", n)
+		}
+	})
+}
+
+// A caller that comes after everyone left a request waiting for a credit
+// starts a new one, and gets the response.
+func TestCallerAfterAStoppedRequestStartsANewOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json"), fixture(t, "time_series_aapl_1day.json")}}
+		c := newTestClient(t, 1, api)
+		if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 2); err != nil { // spends this minute's credit
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := c.TimeSeries(ctx, "AAPL", "1day", 2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want the deadline", err)
+		}
+
+		got, err := c.TimeSeries(t.Context(), "AAPL", "1day", 2)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("got %d candles (%v), want 2", len(got), err)
+		}
+		if n := api.count(); n != 2 {
+			t.Errorf("%d requests, want 2", n)
+		}
+	})
+}
+
+// A request that all callers left after its credit was spent, and that fails
+// after a new one took its place, leaves the new one for later callers to join.
+func TestStoppedRequestDoesNotHideItsReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		failed := reply{http.StatusInternalServerError, []byte(`{"code":500,"message":"boom","status":"error"}`)}
+		api := &fakeAPI{replies: []reply{failed, fixture(t, "time_series_eurusd_1day.json")}, delay: 300 * time.Millisecond}
+		c := newTestClient(t, 610, api)
+		series := func(ctx context.Context) error {
+			_, err := c.TimeSeries(ctx, "EUR/USD", "1day", 2)
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_ = series(ctx) // starts the first request, which fails at 300 ms, and leaves at 100 ms
+		var wg sync.WaitGroup
+		for _, at := range []time.Duration{50 * time.Millisecond, 250 * time.Millisecond} { // 150 ms: a new request; 350 ms: joins it
+			wg.Go(func() {
+				time.Sleep(at)
+				if err := series(t.Context()); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if n := api.count(); n != 2 {
+			t.Errorf("%d requests, want 2: the last caller should join the second request", n)
 		}
 	})
 }

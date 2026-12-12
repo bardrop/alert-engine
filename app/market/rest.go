@@ -182,7 +182,7 @@ const startDate = "2006-01-02T15:04:05"
 // a readable time is skipped.
 func (c *Client) PressReleases(ctx context.Context, symbol string, since time.Time, page, n int) ([]Release, error) {
 	const path = "/press_releases"
-	body, _, err := c.request(ctx, path, url.Values{
+	body, _, err := c.request(ctx, ctx, path, url.Values{
 		"symbol":     {symbol},
 		"start_date": {since.UTC().Format(startDate)},
 		"timezone":   {"UTC"},
@@ -385,48 +385,44 @@ func number(v any) (float64, bool) {
 
 // get returns the body of a successful GET path?q and the time its request was sent.
 // A fresh cached response costs nothing, and callers that ask at the same time
-// share one request. That request runs on its own context: a caller that leaves
-// fails only itself, and if all leave, the request still finishes and fills the
-// cache, as its credit is spent anyway.
+// share one request. A caller that leaves fails only itself. The request waits
+// for a credit only while someone waits for it; once the credit is spent, it
+// finishes and fills the cache even if all have left.
 func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, time.Time, error) {
 	if c.cache == nil {
-		return c.request(ctx, path, q)
-	}
-	key := path + "?" + q.Encode() // no API key: safe to log
-	if e, ok := c.cache.lookup(key); ok {
-		return e.body, e.sent, nil
+		return c.request(ctx, ctx, path, q)
 	}
 	if err := ctx.Err(); err != nil { // a caller that has left starts no request
 		return nil, time.Time{}, wrap(path, q.Get("symbol"), err)
 	}
-	call := c.cache.calls.DoChan(key, func() (any, error) {
-		if e, ok := c.cache.lookup(key); ok { // a request that just ended stored it
-			return e, nil
-		}
-		body, sent, err := c.request(context.WithoutCancel(ctx), path, q)
-		if err != nil {
-			return nil, err
-		}
-		e := entry{body: body, sent: sent}
-		c.cache.store(key, e)
-		return e, nil
-	})
-	select {
-	case res := <-call:
-		if res.Err != nil {
-			return nil, time.Time{}, res.Err
-		}
-		e := res.Val.(entry)
+	key := path + "?" + q.Encode() // no API key: safe to log
+	e, f, isNew := c.cache.join(key)
+	if f == nil {
 		return e.body, e.sent, nil
+	}
+	if isNew {
+		go func() {
+			body, sent, err := c.request(f.ctx, context.WithoutCancel(f.ctx), path, q)
+			c.cache.land(key, f, entry{body: body, sent: sent}, err)
+		}()
+	}
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, time.Time{}, f.err
+		}
+		return f.e.body, f.e.sent, nil
 	case <-ctx.Done():
+		c.cache.leave(f)
 		return nil, time.Time{}, wrap(path, q.Get("symbol"), ctx.Err())
 	}
 }
 
 // request sends GET path?q, past the cache, and returns the body of a successful
-// response and the time the request was sent. Each request spends a credit; after a
-// 429 it marks the minute spent and retries, so Take waits for the next minute.
-func (c *Client) request(ctx context.Context, path string, q url.Values) ([]byte, time.Time, error) {
+// response and the time the request was sent. Each request spends a credit, waited
+// for under ctx; once it is spent, the request runs under sendCtx. After a 429 it
+// marks the minute spent and retries, so Take waits for the next minute.
+func (c *Client) request(ctx, sendCtx context.Context, path string, q url.Values) ([]byte, time.Time, error) {
 	key := path + "?" + q.Encode() // no API key: safe to log
 	symbol := q.Get("symbol")
 	for attempt := 1; ; attempt++ {
@@ -434,7 +430,7 @@ func (c *Client) request(ctx context.Context, path string, q url.Values) ([]byte
 			return nil, time.Time{}, wrap(path, symbol, err)
 		}
 		sent := time.Now() // before the request: a candle that closes during it may come back unfinished
-		body, err := c.fetch(ctx, key)
+		body, err := c.fetch(sendCtx, key)
 		if apiErr, ok := errors.AsType[*APIError](err); ok && apiErr.Code == http.StatusTooManyRequests {
 			c.log.Warn("twelvedata: out of credits for this minute", "request", key, "attempt", attempt)
 			c.lim.Spent()
