@@ -278,6 +278,16 @@ td.day { white-space: nowrap; }
 .symbox:focus-within { border-color: var(--blue); outline: 1px solid var(--blue); outline-offset: 0; }
 .symbox > input { flex: 1; min-width: 120px; height: 30px; padding: 0 8px; border: 0; background: transparent; outline: none; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sym-wrap { position: relative; }
+.sym-opts {
+  position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 4px); margin: 0; padding: 4px;
+  list-style: none; background: var(--bg); border: 1px solid var(--tab-line); border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(29, 29, 31, .1); max-height: 264px; overflow-y: auto;
+}
+.sym-opt { padding: 5px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sym-opt b { font-weight: 700; }
+.sym-opt:hover { background: var(--panel); }
+.sym-opt[aria-selected="true"] { background: var(--soft); }
 .chip {
   display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 10px;
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px; white-space: nowrap;
@@ -481,11 +491,15 @@ input.w-out { width: 100px; }
       </div>
       <div class="fld">
         <label class="label" for="symInput">Symbols</label>
-        <div class="input symbox" id="symBox">
-          <ul class="chips" id="symChips" aria-label="Chosen symbols"></ul>
-          <input id="symInput" placeholder="AAPL, EUR/USD" spellcheck="false" autocomplete="off" autocapitalize="characters" aria-describedby="symHelp">
+        <div class="sym-wrap">
+          <div class="input symbox" id="symBox">
+            <ul class="chips" id="symChips" aria-label="Chosen symbols"></ul>
+            <input id="symInput" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="symOptions"
+              placeholder="AAPL, EUR/USD" spellcheck="false" autocomplete="off" autocapitalize="characters" aria-describedby="symHelp">
+          </div>
+          <ul class="sym-opts" id="symOptions" role="listbox" aria-label="Matching symbols" tabindex="-1" hidden></ul>
         </div>
-        <p class="help" id="symHelp">Press Enter or a comma after each symbol.</p>
+        <p class="help" id="symHelp" aria-live="polite">Type to search Twelve Data's symbols. Press Enter or a comma after each one.</p>
       </div>
       <div class="fld">
         <span class="label" id="condLabel">Condition</span>
@@ -1081,6 +1095,89 @@ function commitPendingSym() {
   if (inp.value.trim()) { addSyms(inp.value); inp.value = ''; }
 }
 
+/* symbol search: the part being typed, against GET /symbols */
+const SYM_LIMIT = 10;
+const SYM_HELP = "Type to search Twelve Data's symbols. Press Enter or a comma after each one.";
+const symSearch = { cache: new Map(), ctl: null, timer: 0, items: [], active: -1 };
+function symHelp(text) { $('symHelp').textContent = text || SYM_HELP; }
+function symOptsOpen() { return !$('symOptions').hidden; }
+function closeSymOpts() {
+  clearTimeout(symSearch.timer);
+  if (symSearch.ctl) { symSearch.ctl.abort(); symSearch.ctl = null; }
+  symSearch.items = []; symSearch.active = -1;
+  const ul = $('symOptions'), inp = $('symInput');
+  ul.hidden = true; ul.replaceChildren();
+  inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant');
+}
+// cachedSyms answers q from an earlier answer: its own, or that of a shorter
+// q that was complete (fewer than SYM_LIMIT), filtered here.
+function cachedSyms(q) {
+  const k = q.toLowerCase();
+  if (symSearch.cache.has(k)) return symSearch.cache.get(k);
+  for (let n = k.length - 1; n > 0; n--) {
+    const hit = symSearch.cache.get(k.slice(0, n));
+    if (hit && hit.length < SYM_LIMIT) return hit.filter(s => s.toLowerCase().startsWith(k));
+  }
+  return null;
+}
+function searchSyms(now) {
+  clearTimeout(symSearch.timer);
+  const q = $('symInput').value.trim();
+  if (!q || /^eval:/i.test(q) || q.length > 64) { closeSymOpts(); symHelp(); return; } // EVAL: symbols are made up
+  const hit = cachedSyms(q);
+  if (hit) { showSymOpts(q, hit); return; }
+  symSearch.timer = setTimeout(() => fetchSyms(q), now ? 0 : 150);
+}
+async function fetchSyms(q) {
+  if (symSearch.ctl) symSearch.ctl.abort();
+  const ctl = symSearch.ctl = new AbortController();
+  try {
+    const res = await fetch(`/symbols?q=${enc(q)}&limit=${SYM_LIMIT}`, { signal: ctl.signal });
+    const j = await readJSON(res);
+    if (ctl !== symSearch.ctl) return; // a newer search took over
+    symSearch.ctl = null;
+    if (res.status === 503) { closeSymOpts(); symHelp('The symbol list is still loading. Type symbols in full for now.'); return; }
+    if (!res.ok) { closeSymOpts(); symHelp(`Symbol search failed: ${reasonOf(j, res)}`); return; }
+    const list = Array.isArray(j && j.symbols) ? j.symbols : [];
+    if (symSearch.cache.size > 500) symSearch.cache.clear();
+    symSearch.cache.set(q.toLowerCase(), list);
+    if ($('symInput').value.trim() === q) showSymOpts(q, list);
+  } catch (e) {
+    if (e.name === 'AbortError' || ctl !== symSearch.ctl) return;
+    symSearch.ctl = null;
+    closeSymOpts(); symHelp("Can't reach the server to search symbols. Type them in full.");
+  }
+}
+function showSymOpts(q, list) {
+  const ul = $('symOptions'), inp = $('symInput');
+  if (!list.length) { closeSymOpts(); symHelp(`No Twelve Data symbol starts with “${q}”.`); return; }
+  symHelp();
+  symSearch.items = list; symSearch.active = -1;
+  ul.replaceChildren(...list.map((sym, i) => h('li', { class: 'sym-opt', role: 'option', id: `symOpt${i}`, 'aria-selected': 'false', 'data-sym': sym },
+    h('b', {}, sym.slice(0, q.length)), sym.slice(q.length))));
+  ul.hidden = false;
+  inp.setAttribute('aria-expanded', 'true'); inp.removeAttribute('aria-activedescendant');
+}
+function moveSymOpt(step) {
+  const n = symSearch.items.length;
+  if (!n) return;
+  const i = symSearch.active < 0 ? (step > 0 ? 0 : n - 1) : (symSearch.active + step + n) % n;
+  symSearch.active = i;
+  for (const li of $('symOptions').children) li.setAttribute('aria-selected', String(li.id === `symOpt${i}`));
+  const li = $(`symOpt${i}`);
+  $('symInput').setAttribute('aria-activedescendant', li.id);
+  li.scrollIntoView({ block: 'nearest' });
+}
+// pickSym adds a symbol from the list as it is: it never splits it, as a few
+// real symbols hold a space.
+function pickSym(sym) {
+  const inp = $('symInput');
+  closeSymOpts();
+  inp.value = '';
+  if (!model.symbols.includes(sym)) { model.symbols.push(sym); renderSyms(); changed(); fetchQuotes([sym]); }
+  inp.focus();
+}
+
 /* the live sentence and the kind of alert */
 function changed() {
   clearMarks();
@@ -1170,6 +1267,7 @@ function resetForm(t) {
   }
   syncForm();
   if (mode === 'json') { setJsonText(JSON.stringify(condJSON(model), null, 2)); $('jsonNote').hidden = true; renderReadout(); }
+  closeSymOpts(); symHelp();
   hideError();
   if (t) fetchQuotes(model.symbols);
 }
@@ -1848,13 +1946,26 @@ function boot() {
     model.news = false;
     renderTree(`n${model.root.children[0].id}-left-kind`);
   });
-  const symInput = $('symInput');
+  const symInput = $('symInput'), symOpts = $('symOptions');
   symInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' || e.key === ',') {
+    const open = symOptsOpen();
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
+      if (open) moveSymOpt(e.key === 'ArrowDown' ? 1 : -1); else searchSyms(true);
+    } else if (e.key === 'Escape' && open) {
+      e.preventDefault(); e.stopPropagation(); // close the list, not the panel
+      closeSymOpts();
+    } else if (e.key === 'Enter' && open && symSearch.active >= 0) {
+      e.preventDefault();
+      pickSym(symSearch.items[symSearch.active]);
+    } else if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      closeSymOpts();
       addSyms(symInput.value); symInput.value = '';
     } else if (e.key === 'Backspace' && !symInput.value && model.symbols.length) {
       model.symbols.pop(); renderSyms(); changed();
+    } else if (e.key === 'Tab') {
+      closeSymOpts();
     }
   });
   symInput.addEventListener('input', () => {
@@ -1865,8 +1976,19 @@ function boot() {
       addSyms(parts.join(','));
       symInput.value = last;
     }
+    searchSyms(false);
   });
-  symInput.addEventListener('blur', commitPendingSym);
+  // A pick from the list must not first add the half-typed text on blur.
+  symInput.addEventListener('blur', e => {
+    if (e.relatedTarget && symOpts.contains(e.relatedTarget)) return;
+    closeSymOpts();
+    commitPendingSym();
+  });
+  symOpts.addEventListener('mousedown', e => e.preventDefault()); // keep the focus in the input
+  symOpts.addEventListener('click', e => { const li = e.target.closest('[data-sym]'); if (li) pickSym(li.dataset.sym); });
+  symOpts.addEventListener('focusout', e => {
+    if (e.relatedTarget !== symInput && !symOpts.contains(e.relatedTarget)) { closeSymOpts(); commitPendingSym(); }
+  });
   $('symBox').addEventListener('click', e => { if (e.target === e.currentTarget || e.target.id === 'symChips') symInput.focus(); });
   const form = $('ruleForm');
   form.addEventListener('submit', e => { e.preventDefault(); createRule(); });
