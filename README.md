@@ -87,14 +87,21 @@ These follow the organizers' answers in Slack.
 
 ## How credits are spent
 
-The plan gives 610 credits a minute. Each user of the API has its own limiter, so none can starve another, and 10 stay spare. The budgets are named constants at the top of `cmd/serve.go`:
+The plan gives 610 credits a minute. Each user of the API has its own limiter, so none can starve another, and 10 stay spare. The budgets are named constants at the top of `cmd/serve.go`.
+
+No answer is paid for twice. All budgets but the warm-ups share one cache:
+- A reply is reused for 10 minutes, whichever budget fetched it. A backtest reuses what the daily worker fetched.
+- A request still in flight is shared. If 50 users backtest the same rule at once, they pay once. A caller that leaves does not fail the others.
+- History lengths are rounded up to 31, 101 or 1,001 rows, so nearby lengths share one reply. The daily worker fetches 31, so a backtest of up to 30 days costs nothing while its data is fresh.
+- Warm-ups skip the cache: each one is read once, and at ~200 KB each they would only push out replies that get reused.
+- Press releases are never cached: news must stay fresh.
 
 | Budget | A minute | Spends on |
 | --- | --- | --- |
 | Stream warm-ups | 140 | One `/time_series` call (1,599 candles) per live (symbol, interval) that has indicator rules, once per process; at most 4 at once; at most 8 tries if it fails. Ticks come over the WebSocket and spend no REST credits. `EVAL:` symbols never call the API. |
-| Daily worker | 140 | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 65 min), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
+| Daily worker | 140 | Per symbol: 1 `time_series` + 1 per distinct indicator + 1 per fundamentals endpoint, shared by all rules on the symbol. Fetched again only when a new daily candle may have closed (the next exchange midnight + 75 min: an hour for a daylight saving shift, plus 10 min so a cached reply is never from before the close), when the data is 24 h old (fundamentals are never older than a day), or when a new rule reads something not held yet. A thousand users with rules on AAPL cost the same as one. |
 | News worker | 140 | One `/press_releases` call per symbol about once a minute, shared by all news rules on it (more pages only when a page is full). With more than 140 symbols the interval grows: 1,000 symbols are asked about every 7 minutes. |
-| Backtests | 140 | `symbols × (1 + indicators + endpoints)` per request, at most 100 (else `400` with the count). Responses are cached for 10 minutes. |
+| Backtests | 140 | At most `symbols × (1 + indicators + endpoints)` per request, and at most 100 (else `400` with the count). Anything already in the shared cache or in flight is free. |
 | Prices on the page | 40 | `GET /quotes`: a live tick younger than 10 minutes is free; otherwise one `/price` call, cached 10 minutes. A symbol the API does not know is not asked again for 10 minutes. `EVAL:` symbols never call the API: only their last tick counts. |
 
 On `429` the client marks the minute as spent and waits for the next minute before it retries (at most twice). It never retries right away.

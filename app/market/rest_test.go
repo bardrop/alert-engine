@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -82,7 +83,7 @@ func TestTimeSeries(t *testing.T) {
 				if !slices.EqualFunc(got, tc.want, sameCandle) {
 					t.Errorf("got  %v\nwant %v", got, tc.want)
 				}
-				want := url.Values{"symbol": {tc.symbol}, "interval": {tc.interval}, "outputsize": {strconv.Itoa(tc.n + 2)}, "apikey": {testKey}}
+				want := url.Values{"symbol": {tc.symbol}, "interval": {tc.interval}, "outputsize": {"33"}, "apikey": {testKey}}
 				api.wantRequest(t, 0, "/time_series", want)
 			})
 		})
@@ -108,7 +109,7 @@ func TestIndicator(t *testing.T) {
 			t.Errorf("got  %v\nwant %v", got, want)
 		}
 		api.wantRequest(t, 0, "/macd", url.Values{
-			"symbol": {"BTC/USD"}, "interval": {"1h"}, "outputsize": {"4"}, "apikey": {testKey},
+			"symbol": {"BTC/USD"}, "interval": {"1h"}, "outputsize": {"33"}, "apikey": {testKey},
 			"fast_period": {"12"}, "slow_period": {"26"}, "signal_period": {"9"},
 		})
 	})
@@ -280,7 +281,7 @@ func TestCache(t *testing.T) {
 		}
 
 		first := series()
-		time.Sleep(cacheTTL - time.Minute) // now Dec 13, but the cached Dec 12 candle was open when fetched
+		time.Sleep(CacheTTL - time.Minute) // now Dec 13, but the cached Dec 12 candle was open when fetched
 		if again := series(); !slices.EqualFunc(again, first, sameCandle) {
 			t.Errorf("cached call got %v, want %v", again, first)
 		}
@@ -290,7 +291,203 @@ func TestCache(t *testing.T) {
 		time.Sleep(time.Minute)
 		series()
 		if n := api.count(); n != 2 {
-			t.Errorf("%d requests, want 2: the entry should expire after %v", n, cacheTTL)
+			t.Errorf("%d requests, want 2: the entry should expire after %v", n, CacheTTL)
+		}
+	})
+}
+
+// Callers that ask for the same thing at the same time share one request.
+func TestCallsInFlightAreShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}, delay: 300 * time.Millisecond}
+		c := newTestClient(t, 610, api)
+
+		var wg sync.WaitGroup
+		for range 50 {
+			wg.Go(func() {
+				if got, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 2); err != nil || len(got) != 2 {
+					t.Errorf("got %d candles (%v), want 2", len(got), err)
+				}
+			})
+		}
+		wg.Wait()
+		if n := api.count(); n != 1 {
+			t.Errorf("%d requests, want 1: callers at the same time should share one", n)
+		}
+	})
+}
+
+// Clients that share a cache share its responses: each keeps its own budget,
+// but none pays for what another has just fetched.
+func TestClientsShareACache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		cache := NewCache()
+		first := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}}
+		second := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}}
+		a := newTestClientWithCache(t, 10, first, cache)
+		b := newTestClientWithCache(t, 10, second, cache)
+
+		want, err := a.TimeSeries(t.Context(), "EUR/USD", "1day", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := b.TimeSeries(t.Context(), "EUR/USD", "1day", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(got, want, sameCandle) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		if n := second.count(); n != 0 {
+			t.Errorf("the second client made %d requests, want 0: the first one's response is in the shared cache", n)
+		}
+	})
+}
+
+// A caller that leaves gets its own error at once, and the callers that share
+// its request still get the response.
+func TestCallerThatLeavesDoesNotFailTheOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}, delay: 300 * time.Millisecond}
+		c := newTestClient(t, 10, api)
+		ask := func(ctx context.Context, done chan<- error) {
+			_, err := c.TimeSeries(ctx, "EUR/USD", "1day", 2)
+			done <- err
+		}
+
+		ctx, leave := context.WithCancel(t.Context())
+		left, stayed := make(chan error, 1), make(chan error, 1)
+		go ask(ctx, left) // starts the request
+		synctest.Wait()
+		go ask(t.Context(), stayed) // joins it
+		synctest.Wait()
+		leave()
+		if err := <-left; !errors.Is(err, context.Canceled) {
+			t.Errorf("the caller that left got %v, want context.Canceled", err)
+		}
+		if err := <-stayed; err != nil {
+			t.Errorf("the caller that stayed got %v, want the candles", err)
+		}
+		if n := api.count(); n != 1 {
+			t.Errorf("%d requests, want 1", n)
+		}
+	})
+}
+
+// A request whose callers have all left still finishes and fills the cache:
+// its credit is spent anyway, so the next caller gets the response for free.
+func TestRequestEveryoneLeftStillFillsTheCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}, delay: 300 * time.Millisecond}
+		c := newTestClient(t, 10, api)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if _, err := c.TimeSeries(ctx, "EUR/USD", "1day", 2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want the deadline", err)
+		}
+		time.Sleep(time.Second) // the request finishes meanwhile
+		if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 2); err != nil {
+			t.Fatal(err)
+		}
+		if n := api.count(); n != 1 {
+			t.Errorf("%d requests, want 1: the response no one waited for should be cached", n)
+		}
+	})
+}
+
+// A caller that has already left starts no request: it would spend a credit
+// for no one.
+func TestCallerThatHasLeftAsksNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}}
+		c := newTestClient(t, 10, api)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := c.TimeSeries(ctx, "EUR/USD", "1day", 2); !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+		synctest.Wait() // a request started in the background would have arrived by now
+		if n := api.count(); n != 0 {
+			t.Errorf("%d requests, want 0", n)
+		}
+	})
+}
+
+// A client without a cache asks every time. The engine's warm-ups use one:
+// each (symbol, interval) warms once, so caching them would only hold memory.
+func TestClientWithoutCacheAsksEveryTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}}
+		c := newTestClientWithCache(t, 10, api, nil)
+		for range 2 {
+			if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := api.count(); n != 2 {
+			t.Errorf("%d requests, want 2", n)
+		}
+	})
+}
+
+// A history asks for 31, 101 or 1001 closed rows, the first that covers n, so
+// nearby lengths share one request; a longer one asks for n. Two more rows
+// cover the open candle and a spare.
+func TestHistorySizes(t *testing.T) {
+	tests := []struct {
+		n          int
+		outputsize string
+	}{
+		{1, "33"}, {31, "33"}, {32, "103"}, {101, "103"}, {102, "1003"}, {1001, "1003"}, {1002, "1004"}, {1599, "1601"},
+	}
+	for _, tc := range tests {
+		t.Run(strconv.Itoa(tc.n), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sleepUntil(fetchedAt)
+				api := &fakeAPI{replies: []reply{fixture(t, "time_series_eurusd_1day.json")}}
+				c := newTestClient(t, 10, api)
+				if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", tc.n); err != nil {
+					t.Fatal(err)
+				}
+				api.wantRequest(t, 0, "/time_series", url.Values{
+					"symbol": {"EUR/USD"}, "interval": {"1day"}, "outputsize": {tc.outputsize}, "apikey": {testKey},
+				})
+			})
+		})
+	}
+}
+
+// A shorter history comes from a longer one's cached response, cut to exactly
+// the n rows asked for.
+func TestShorterHistoryComesFromTheCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{dailySeries(40)}}
+		c := newTestClient(t, 10, api)
+
+		if _, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 31); err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.TimeSeries(t.Context(), "EUR/USD", "1day", 11)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := api.count(); n != 1 {
+			t.Errorf("%d requests, want 1: 11 rows fit in the cached 31", n)
+		}
+		closes := make([]float64, len(got))
+		for i, candle := range got {
+			closes[i] = candle.Close
+		}
+		// The last 11 closed days, oldest first: yesterday's candle closed at 101.
+		if want := []float64{111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101}; !slices.Equal(closes, want) {
+			t.Errorf("closes %v, want %v", closes, want)
 		}
 	})
 }
@@ -426,9 +623,10 @@ func TestTimeoutErrorHidesKey(t *testing.T) {
 }
 
 // fakeAPI is a fake Twelve Data server. It answers each request with the next reply
-// (the last one repeats) and records each request and the time it arrived.
+// (the last one repeats), after delay, and records each request and the time it arrived.
 type fakeAPI struct {
 	replies []reply
+	delay   time.Duration // before each reply, as a real call takes a few hundred milliseconds
 
 	mu    sync.Mutex
 	urls  []*url.URL
@@ -447,6 +645,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.times = append(f.times, time.Now())
 	f.mu.Unlock()
 
+	time.Sleep(f.delay)
 	rep := f.replies[min(i, len(f.replies)-1)]
 	w.WriteHeader(rep.status)
 	_, _ = w.Write(rep.body)
@@ -490,17 +689,23 @@ func fixture(t *testing.T, name string) reply {
 	return reply{http.StatusOK, body}
 }
 
-// newTestClient returns a Client that talks to h over in-memory connections. The server
-// then runs inside the synctest bubble, and the fake clock can move on while the client
-// waits for a credit; a real socket would keep the bubble busy.
+// newTestClient returns a Client with its own cache that talks to h over in-memory
+// connections. The server then runs inside the synctest bubble, and the fake clock can
+// move on while the client waits for a credit; a real socket would keep the bubble busy.
 func newTestClient(t *testing.T, perMinute int, h http.Handler) *Client {
+	t.Helper()
+	return newTestClientWithCache(t, perMinute, h, NewCache())
+}
+
+// newTestClientWithCache is newTestClient with the given cache; nil means none.
+func newTestClientWithCache(t *testing.T, perMinute int, h http.Handler, cache *Cache) *Client {
 	t.Helper()
 	ln := &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: h}}
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	c := NewClient(srv.URL, testKey, NewLimiter(perMinute), slog.New(slog.DiscardHandler))
+	c := NewClient(srv.URL, testKey, NewLimiter(perMinute), cache, slog.New(slog.DiscardHandler))
 	c.http.Transport = &http.Transport{DialContext: ln.dial}
 	t.Cleanup(c.http.CloseIdleConnections)
 	return c
@@ -545,6 +750,18 @@ type pipeAddr struct{}
 
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
+
+// dailySeries is a /time_series reply for a symbol in UTC: today's open daily
+// candle, then closed days before it, newest first. The candle that opened i
+// days ago closed at 100+i. It reads the clock, so call it inside the bubble.
+func dailySeries(closed int) reply {
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	rows := make([]string, closed+1)
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"datetime":%q,"close":"%d"}`, today.AddDate(0, 0, -i).Format(time.DateOnly), 100+i)
+	}
+	return reply{http.StatusOK, []byte(`{"meta":{"symbol":"EUR/USD","interval":"1day"},"values":[` + strings.Join(rows, ",") + `],"status":"ok"}`)}
+}
 
 func sameCandle(a, b Candle) bool {
 	return a.Start.Equal(b.Start) && a.Start.Location() == time.UTC && a.Date == b.Date && a.Close == b.Close

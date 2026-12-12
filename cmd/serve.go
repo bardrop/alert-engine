@@ -65,11 +65,17 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	warmUps := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(warmUpCredits), log)
-	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(backtestCredits), log)
-	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(dailyCredits), log)
-	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(newsCredits), log)
-	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits), log)
+	// Each budget has its own limiter, but all share one cache and its
+	// requests in flight, so no answer is paid for twice: a backtest reuses
+	// what the daily worker fetched. Warm-ups get no cache: each (symbol,
+	// interval) warms once per process, so a cached warm-up is never read
+	// again, and at ~200 KB each they would push out answers that are.
+	cache := market.NewCache()
+	warmUps := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(warmUpCredits), nil, log)
+	backtests := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(backtestCredits), cache, log)
+	dailyData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(dailyCredits), cache, log)
+	newsData := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(newsCredits), cache, log)
+	prices := market.NewClient(cfg.RESTURL, cfg.APIKey, market.NewLimiter(quoteCredits), cache, log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callbacks close over eng, which is set right after.

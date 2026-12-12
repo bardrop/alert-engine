@@ -321,14 +321,34 @@ func TestNextClose(t *testing.T) {
 		want time.Time
 	}{
 		{"crypto: the next day's candle", day(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)), testNow,
-			time.Date(2026, 12, 13, 1, 5, 0, 0, time.UTC)},
+			time.Date(2026, 12, 13, 1, 15, 0, 0, time.UTC)},
 		{"stock on a weekend: a day later", day(nyFriday), time.Date(2026, 12, 13, 7, 0, 0, 0, time.UTC),
-			time.Date(2026, 12, 14, 6, 5, 0, 0, time.UTC)},
+			time.Date(2026, 12, 14, 6, 15, 0, 0, time.UTC)},
 		{"no data", &series{}, testNow, testNow.Add(noDataRetry)},
 	}
 	for _, tt := range tests {
 		if got := nextClose(tt.d, tt.now); !got.Equal(tt.want) {
 			t.Errorf("%s: nextClose = %v, want %v", tt.name, got, tt.want)
 		}
+	}
+}
+
+// The worker fetches a new candle late enough that a cached reply, which may be
+// market.CacheTTL old, was sent after the candle closed. Else the reply has no
+// new candle, and the worker waits a day as if it were a holiday. The tightest
+// case is the week US clocks fall back (Sunday 1 Nov 2026): the due time still
+// counts from Friday's candle, which opened in summer time.
+func TestDueLeavesRoomForTheCache(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	friday := time.Date(2026, 10, 30, 0, 0, 0, 0, ny)
+	d := &series{candles: []market.Candle{{Start: friday.UTC()}}}
+	mondayClose := time.Date(2026, 11, 3, 0, 0, 0, 0, ny) // Monday's candle closes at Tuesday's midnight
+	due := nextClose(d, mondayClose.Add(-time.Hour))
+	if sent := due.Add(-market.CacheTTL); !sent.After(mondayClose) {
+		t.Errorf("due %v: a reply cached at %v was sent before Monday's candle closed at %v",
+			due.In(ny), sent.In(ny), mondayClose)
 	}
 }

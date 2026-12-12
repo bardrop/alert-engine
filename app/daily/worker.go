@@ -25,11 +25,14 @@ const (
 	// new rule wakes it at once.
 	passEvery = 5 * time.Minute
 	// catchUp is how many candles before the last one the worker fetches,
-	// to catch up after downtime.
+	// to catch up after downtime. catchUp+1 is the market client's smallest
+	// history size, so a backtest of up to 30 days reuses what it fetched.
 	catchUp = 30
 	// closeMargin is how long after a candle's expected close the worker
-	// fetches it; more than an hour, to cover a daylight saving shift.
-	closeMargin = 65 * time.Minute
+	// fetches it: an hour for a daylight saving shift, plus the age a cached
+	// reply may have, so the reply it reads was sent after the close (else it
+	// has no new candle, and the worker waits a day), plus 5 minutes spare.
+	closeMargin = time.Hour + market.CacheTTL + 5*time.Minute
 	// maxDataAge is how old held data, fundamentals included, may get.
 	maxDataAge = 24 * time.Hour
 	// noDataRetry is how long to wait on a symbol the API has no data for.

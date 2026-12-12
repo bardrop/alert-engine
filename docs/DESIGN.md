@@ -158,6 +158,11 @@ Restored state means an always-true rule stays `last = true` and does not fire a
 ## 11. Daily path (levels 1, 6, 7, 8)
 
 - **REST client.** Every call goes through a credit limiter per wall-clock minute. Each user of the API has its own: stream warm-ups, the daily worker, backtests and the news worker 140 a minute each, prices for the page 40 (600 of 610, 10 spare), so none can starve another. The budgets are named constants in `cmd/serve.go`. On `429`, the client waits for the next minute and does not retry right away.
+- **One cache, shared calls.** All clients but the warm-ups share one `market.Cache`, so no answer is paid for twice. Each still spends from its own limiter.
+  - A reply is reused for 10 minutes (`market.CacheTTL`), whichever client fetched it. Keys are path and query, never the API key, so they are safe to log.
+  - A request in flight is shared (`singleflight`). It runs on its own context: a caller that leaves fails only itself. If all leave, it still finishes and fills the cache, as its credit is spent anyway. A caller that has already left starts no request.
+  - History lengths are rounded up to 31, 101 or 1,001 rows, and each caller still gets exactly the rows it asked for. The daily worker fetches 31, so a backtest of up to 30 days reuses its reply.
+  - Warm-ups have no cache: each (symbol, interval) warms once per process, so a cached warm-up (~200 KB) is never read again.
 - **Backtest** (`GET .../backtest?days=N`):
   - Fetch the daily `time_series` (closed candles only: today's open candle is dropped). Fetch each daily indicator from its API endpoint with the same params, and each `field` endpoint once.
   - Evaluate day by day in date order. The day before the window only sets the starting state and emits nothing.
@@ -172,7 +177,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
   - A `429`, a server error or a network error fails the fetch, and the next pass tries again. It never counts as missing data.
   - `detected_at` is taken when the data has arrived.
   - A backtest answers `400` with the reason for a refused request and for `EVAL:` symbols, which have no history, and `502` only for an outage.
-- **Credits.** The worker fetches each symbol once for all its daily rules (time series, each distinct indicator, each fundamentals endpoint) and holds it. It fetches again only when a new daily candle may have closed (the next exchange midnight plus 65 minutes), when the data is a day old, or when a new rule reads something it does not hold. Backtests cost `symbols × (1 + indicators + endpoints)`, at most 100 per request, and responses are cached for 10 minutes.
+- **Credits.** The worker fetches each symbol once for all its daily rules (time series, each distinct indicator, each fundamentals endpoint) and holds it. It fetches again only when a new daily candle may have closed (the next exchange midnight plus 75 minutes: an hour for a daylight saving shift, plus the 10 minutes a cached reply may be old, so the reply it reads is never from before the close), when the data is a day old, or when a new rule reads something it does not hold. Backtests cost at most `symbols × (1 + indicators + endpoints)`, and at most 100 per request; what is in the shared cache or in flight is free.
 
 ## 11b. News path (level 8)
 

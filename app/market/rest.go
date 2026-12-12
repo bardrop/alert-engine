@@ -16,15 +16,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	_ "time/tzdata" // exchange time zones, even in a minimal container
 )
 
 const (
 	defaultBaseURL = "https://api.twelvedata.com"
-	cacheTTL       = 10 * time.Minute
-	cacheSize      = 2000
 	maxRetries     = 2 // retries after a 429
 )
 
@@ -64,33 +61,29 @@ func Rejected(err error) bool {
 }
 
 // Client calls the Twelve Data REST API. It is safe for concurrent use.
-// Every request spends a credit from the Limiter. Successful responses are cached for 10 minutes.
+// Every request spends a credit from the Limiter. With a Cache, a successful
+// response is reused for CacheTTL, and a request in flight is shared.
 type Client struct {
 	baseURL string
 	apiKey  string
 	lim     *Limiter
+	cache   *Cache // nil: every call asks the API
 	log     *slog.Logger
 	http    *http.Client
-
-	mu    sync.Mutex
-	cache map[string]entry // by path and query, without the API key
-}
-
-// entry is a cached response body and the time its request was sent.
-type entry struct {
-	body []byte
-	sent time.Time
 }
 
 // NewClient returns a Client. baseURL "" means https://api.twelvedata.com.
-func NewClient(baseURL, apiKey string, lim *Limiter, log *slog.Logger) *Client {
+// Clients given one cache share its responses and its requests in flight,
+// while each spends credits from its own lim. With a nil cache, every call
+// asks the API.
+func NewClient(baseURL, apiKey string, lim *Limiter, cache *Cache, log *slog.Logger) *Client {
 	return &Client{
 		baseURL: strings.TrimSuffix(cmp.Or(baseURL, defaultBaseURL), "/"),
 		apiKey:  apiKey,
 		lim:     lim,
+		cache:   cache,
 		log:     log,
 		http:    &http.Client{Timeout: 15 * time.Second},
-		cache:   make(map[string]entry),
 	}
 }
 
@@ -229,6 +222,22 @@ type row struct {
 	first    string         // the first key after "datetime", in the API's order
 }
 
+// sizes are the history lengths series asks for: n is rounded up to the first
+// that covers it, so nearby lengths share one request and one cached response.
+// 31 is what the daily worker fetches per symbol, so a backtest of up to 30
+// days reuses it.
+var sizes = [...]int{31, 101, 1001}
+
+// size returns how many closed rows series asks for when n are wanted.
+func size(n int) int {
+	for _, s := range sizes {
+		if n <= s {
+			return s
+		}
+	}
+	return n
+}
+
 // series returns the last n closed rows of a time series or indicator, oldest first.
 func (c *Client) series(ctx context.Context, path, symbol, interval string, params map[string]string, n int) ([]row, error) {
 	sp, ok := spans[interval]
@@ -244,7 +253,7 @@ func (c *Client) series(ctx context.Context, path, symbol, interval string, para
 	}
 	q.Set("symbol", symbol)
 	q.Set("interval", interval)
-	q.Set("outputsize", strconv.Itoa(n+2)) // one more for the open candle, one spare
+	q.Set("outputsize", strconv.Itoa(size(n)+2)) // one more for the open candle, one spare
 	body, sent, err := c.get(ctx, path, q)
 	if err != nil {
 		return nil, err
@@ -375,18 +384,43 @@ func number(v any) (float64, bool) {
 }
 
 // get returns the body of a successful GET path?q and the time its request was sent.
-// A fresh cached response costs nothing.
+// A fresh cached response costs nothing, and callers that ask at the same time
+// share one request. That request runs on its own context: a caller that leaves
+// fails only itself, and if all leave, the request still finishes and fills the
+// cache, as its credit is spent anyway.
 func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, time.Time, error) {
+	if c.cache == nil {
+		return c.request(ctx, path, q)
+	}
 	key := path + "?" + q.Encode() // no API key: safe to log
-	if e, ok := c.lookup(key); ok {
+	if e, ok := c.cache.lookup(key); ok {
 		return e.body, e.sent, nil
 	}
-	body, sent, err := c.request(ctx, path, q)
-	if err != nil {
-		return nil, time.Time{}, err
+	if err := ctx.Err(); err != nil { // a caller that has left starts no request
+		return nil, time.Time{}, wrap(path, q.Get("symbol"), err)
 	}
-	c.store(key, entry{body: body, sent: sent})
-	return body, sent, nil
+	call := c.cache.calls.DoChan(key, func() (any, error) {
+		if e, ok := c.cache.lookup(key); ok { // a request that just ended stored it
+			return e, nil
+		}
+		body, sent, err := c.request(context.WithoutCancel(ctx), path, q)
+		if err != nil {
+			return nil, err
+		}
+		e := entry{body: body, sent: sent}
+		c.cache.store(key, e)
+		return e, nil
+	})
+	select {
+	case res := <-call:
+		if res.Err != nil {
+			return nil, time.Time{}, res.Err
+		}
+		e := res.Val.(entry)
+		return e.body, e.sent, nil
+	case <-ctx.Done():
+		return nil, time.Time{}, wrap(path, q.Get("symbol"), ctx.Err())
+	}
 }
 
 // request sends GET path?q, past the cache, and returns the body of a successful
@@ -463,36 +497,4 @@ func responseError(resp *http.Response, body []byte) error {
 // wrap names the request in err: "twelvedata: /rsi EUR/USD: **symbol** not found".
 func wrap(path, symbol string, err error) error {
 	return fmt.Errorf("twelvedata: %s %s: %w", path, symbol, err)
-}
-
-// lookup returns the cached response for key if it is younger than cacheTTL.
-func (c *Client) lookup(key string) (entry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.cache[key]
-	if !ok || time.Since(e.sent) >= cacheTTL {
-		return entry{}, false
-	}
-	return e, true
-}
-
-// store caches a response. When the cache is full, it drops the expired entries,
-// or the oldest one if none has expired.
-func (c *Client) store(key string, e entry) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.cache) >= cacheSize {
-		var oldest string
-		for k, old := range c.cache {
-			if time.Since(old.sent) >= cacheTTL {
-				delete(c.cache, k)
-			} else if oldest == "" || old.sent.Before(c.cache[oldest].sent) {
-				oldest = k
-			}
-		}
-		if len(c.cache) >= cacheSize {
-			delete(c.cache, oldest)
-		}
-	}
-	c.cache[key] = e
 }
