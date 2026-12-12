@@ -185,6 +185,14 @@ func (sr *series) need() int {
 	return n
 }
 
+// full reports whether the series holds the history in needs: that many
+// closed candles, or a landed warm-up that asked for that many (the API may
+// have fewer). Before that, a live indicator is seeded too recently to match
+// the API, so it gives no value.
+func (sr *series) full(in *instance) bool {
+	return len(sr.closed) >= in.need || sr.warmed >= in.need
+}
+
 // ensure adds an indicator instance for spec, replaying the history so it
 // is as warm as the candles allow. Specs are validated when a rule is
 // created, so New cannot fail here for a stored rule.

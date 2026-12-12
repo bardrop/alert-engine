@@ -179,27 +179,29 @@ func TestWarmUpAfterAShrinkIsCut(t *testing.T) {
 	h.waitSeries("BTC/USD", "1min", "want 30 candles", func(sr *series) bool { return len(sr.closed) == 30 })
 }
 
-// A warm-up that lands after its series was dropped does not bring it back.
-func TestWarmUpForADroppedSeriesIsIgnored(t *testing.T) {
+// A warm-up still waiting for a credit when its series goes (its symbol
+// stays) stops without paying, and does not bring the series back.
+func TestWarmUpOfADroppedSeriesStopsUnpaid(t *testing.T) {
 	h := newHarness(t)
 	h.hist.candles = map[string][]market.Candle{
 		"BTC/USD 1min": liveHistory(100, time.Minute),
 		"BTC/USD 5min": liveHistory(100, 5*time.Minute),
 	}
 	h.rule("u1", smaRule("BTC/USD", "1min", 2))
+	h.waitSeries("BTC/USD", "1min", "want 2 candles", func(sr *series) bool { return sr != nil && len(sr.closed) == 2 })
 	release := h.hist.hold("BTC/USD 5min 2")
 	defer release()
 	five := h.rule("u2", smaRule("BTC/USD", "5min", 2))
+	h.waitHist("the 5min warm-up never started", func(waiting, _ int) bool { return waiting == 1 })
 	if err := h.rules.Delete(context.Background(), "u2", five.ID); err != nil {
 		t.Fatal(err)
 	}
-	h.sync()
+	h.waitHist("the 5min warm-up goes on after its series went", func(_, stopped int) bool { return stopped == 1 })
 	release()
-	deadline := time.Now().Add(3 * time.Second)
-	for h.hist.callCount() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	h.sync()
+	if asked := h.hist.askedFor(); !slices.Equal(asked, []string{"BTC/USD 1min 2"}) {
+		t.Fatalf("paid warm-ups %q, want only [BTC/USD 1min 2]", asked)
 	}
-	time.Sleep(20 * time.Millisecond) // the result reaches the loop
 	h.waitSeries("BTC/USD", "5min", "want no 5min series", func(sr *series) bool { return sr == nil })
 	if got := h.savedCandles("BTC/USD", "5min"); len(got) != 0 {
 		t.Fatalf("saved 5min candles %+v, want none", got)

@@ -57,13 +57,17 @@ type Engine struct {
 	problems rule.ProblemSet // what keeps rules from working, for GET /rules
 
 	// Owned by the loop goroutine (and by Load, before Run starts).
-	symbols  map[string]*symbol
-	slots    map[string][]*slot  // by rule ID
-	warming  map[string]int      // the most candles asked by a warm-up, by "symbol interval"
-	idle     map[string]*symbol  // EVAL: symbols with no rule: dropped after evalIdle with no tick
-	evalLast map[string]tickMark // when dropped EVAL: symbols last ticked
-	freed    int                 // candles dropped since memory last went back to the OS
-	freedAt  time.Time           // when memory last went back
+	symbols map[string]*symbol
+	slots   map[string][]*slot // by rule ID
+	warming map[string]int     // the most candles asked by a warm-up, by "symbol interval"
+	// warmScopes holds the context of each live series' warm-ups, by
+	// "symbol interval". It ends when the series goes, so a warm-up still
+	// waiting for a slot or a credit stops before it pays.
+	warmScopes map[string]warmScope
+	idle       map[string]*symbol  // EVAL: symbols with no rule: dropped after evalIdle with no tick
+	evalLast   map[string]tickMark // when dropped EVAL: symbols last ticked
+	freed      int                 // candles dropped since memory last went back to the OS
+	freedAt    time.Time           // when memory last went back
 
 	now       func() time.Time                     // the wall clock; tests stop it
 	freeOS    func()                               // gives freed memory back to the OS
@@ -91,6 +95,7 @@ func New(conn *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 		symbols:    map[string]*symbol{},
 		slots:      map[string][]*slot{},
 		warming:    map[string]int{},
+		warmScopes: map[string]warmScope{},
 		idle:       map[string]*symbol{},
 		evalLast:   map[string]tickMark{},
 		now:        time.Now,
@@ -200,6 +205,11 @@ func (e *Engine) restore(name string, st symbolState, keep map[string]int, b *ba
 	}
 	s := e.symbol(name)
 	s.time, s.minute = fromUnixNano(st.Time), fromUnixNano(st.Minute)
+	for interval, n := range st.Warmed {
+		if keep[interval] > 0 {
+			s.ensureSeries(interval).warmed = min(n, keep[interval])
+		}
+	}
 	if st.NoPrice {
 		return
 	}
@@ -444,7 +454,7 @@ func (e *Engine) drop(s *symbol, b *batch) {
 	delete(e.symbols, s.name)
 	delete(e.idle, s.name)
 	for interval, sr := range s.series {
-		delete(e.warming, s.name+" "+interval)
+		e.forgetWarmUps(s.name + " " + interval)
 		e.freed += cap(sr.closed)
 	}
 	e.problems.Replace(s.name, nil)
@@ -479,7 +489,7 @@ func (e *Engine) prune(s *symbol, b *batch) {
 		key := s.name + " " + interval
 		if len(sr.inds) == 0 {
 			delete(s.series, interval)
-			delete(e.warming, key)
+			e.forgetWarmUps(key)
 			e.problems.Clear(s.name, historyTopic(interval))
 			e.freed += cap(sr.closed)
 			b.dropSeries(s.name, interval)
@@ -685,23 +695,43 @@ func (e *Engine) requestWarmUp(symbol, interval string, n int) {
 		return
 	}
 	e.warming[key] = n
-	go e.warmUp(symbol, interval, n)
+	sc, ok := e.warmScopes[key]
+	if !ok {
+		sc.ctx, sc.cancel = context.WithCancel(e.warmCtx)
+		e.warmScopes[key] = sc
+	}
+	go e.warmUp(sc.ctx, symbol, interval, n)
+}
+
+type warmScope struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// forgetWarmUps stops the warm-ups of a series that goes: one still waiting
+// for a slot or a credit spends nothing.
+func (e *Engine) forgetWarmUps(key string) {
+	delete(e.warming, key)
+	if sc, ok := e.warmScopes[key]; ok {
+		sc.cancel()
+		delete(e.warmScopes, key)
+	}
 }
 
 // warmUp fetches until it works, waiting longer after each failure. It stops
 // if the API refuses the request (such as an unknown symbol), as asking again
 // gets the same answer, and after maxWarmTries, so a broken pair spends a
-// bounded number of credits.
-func (e *Engine) warmUp(symbol, interval string, n int) {
+// bounded number of credits. It stops at once when ctx ends: the series went.
+func (e *Engine) warmUp(ctx context.Context, symbol, interval string, n int) {
 	wait := e.warmRetry
 	for try := 1; ; try++ {
-		candles, err := e.fetchCandles(symbol, interval, n)
+		candles, err := e.fetchCandles(ctx, symbol, interval, n)
 		switch {
 		case err == nil:
 			e.problems.Clear(symbol, historyTopic(interval))
-			_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, n: n, candles: candles})
+			_ = e.send(ctx, warmUp{symbol: symbol, interval: interval, n: n, candles: candles})
 			return
-		case e.warmCtx.Err() != nil:
+		case ctx.Err() != nil:
 			return
 		case market.Rejected(err), try == maxWarmTries:
 			e.log.Warn("warm-up gave up; indicators will warm from live candles", "symbol", symbol, "interval", interval, "tries", try, "err", err)
@@ -713,7 +743,7 @@ func (e *Engine) warmUp(symbol, interval string, n int) {
 		e.log.Warn("warm-up failed; trying again", "symbol", symbol, "interval", interval, "in", wait, "err", err)
 		select {
 		case <-time.After(wait):
-		case <-e.warmCtx.Done():
+		case <-ctx.Done():
 			return
 		}
 		wait = min(2*wait, maxWarmRetry)
@@ -722,14 +752,17 @@ func (e *Engine) warmUp(symbol, interval string, n int) {
 
 // fetchCandles gets the newest n closed candles, holding one of the warm-up
 // slots.
-func (e *Engine) fetchCandles(symbol, interval string, n int) ([]candle, error) {
+func (e *Engine) fetchCandles(ctx context.Context, symbol, interval string, n int) ([]candle, error) {
 	select {
 	case e.warmSlots <- struct{}{}:
 		defer func() { <-e.warmSlots }()
-	case <-e.warmCtx.Done():
-		return nil, e.warmCtx.Err()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, n)
+	if err := ctx.Err(); err != nil { // it went while this waited for the slot
+		return nil, err
+	}
+	got, err := e.hist.TimeSeries(ctx, symbol, interval, n)
 	if err != nil {
 		return nil, err
 	}

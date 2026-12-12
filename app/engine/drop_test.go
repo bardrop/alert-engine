@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,25 +90,54 @@ func TestLiveSymbolGoesWithItsLastRule(t *testing.T) {
 	}
 }
 
-// A warm-up that lands after its symbol went does not bring it back.
-func TestWarmUpForADroppedSymbolIsIgnored(t *testing.T) {
+// A warm-up still waiting for a credit when its symbol goes stops without
+// paying, and does not bring the symbol back.
+func TestWarmUpOfADroppedSymbolStopsUnpaid(t *testing.T) {
 	h := newHarness(t)
 	h.hist.candles = map[string][]market.Candle{"BTC/USD 1min": liveHistory(10, time.Minute)}
 	release := h.hist.hold("BTC/USD 1min 2")
 	defer release()
 	r := h.rule("u1", smaRule("BTC/USD", "1min", 2))
+	h.waitHist("the warm-up never started", func(waiting, _ int) bool { return waiting == 1 })
 	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
 		t.Fatal(err)
 	}
-	h.sync()
+	h.waitHist("the warm-up goes on after its symbol went", func(_, stopped int) bool { return stopped == 1 })
 	release()
-	deadline := time.Now().Add(3 * time.Second)
-	for h.hist.callCount() < 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	h.sync()
+	if n := h.hist.callCount(); n != 0 {
+		t.Fatalf("%d paid warm-ups, want 0", n)
 	}
-	time.Sleep(20 * time.Millisecond) // the result reaches the loop
 	if h.held("BTC/USD") || h.blockRows("BTC/USD") != 0 {
 		t.Fatal("the warm-up brought BTC/USD back")
+	}
+}
+
+// Warm-ups queued behind others for a slot never run once their series
+// goes: after a mass delete, the live ones are not stuck behind dead work.
+func TestQueuedWarmUpOfADroppedSymbolNeverRuns(t *testing.T) {
+	h := newHarness(t)
+	gate := make(chan struct{})
+	h.hist.gate = gate
+	h.hist.candles = map[string][]market.Candle{}
+	for i := range warmUpsAtATime + 1 {
+		h.hist.candles[fmt.Sprintf("S%d 1min", i)] = liveHistory(10, time.Minute)
+	}
+	for i := range warmUpsAtATime {
+		h.rule("u1", smaRule(fmt.Sprintf("S%d", i), "1min", 2))
+	}
+	h.waitHist("the first warm-ups never started", func(waiting, _ int) bool { return waiting == warmUpsAtATime })
+	queued := h.rule("u1", smaRule(fmt.Sprintf("S%d", warmUpsAtATime), "1min", 2)) // every slot is taken
+	h.sync()
+	if err := h.rules.Delete(context.Background(), "u1", queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.sync()
+	close(gate)
+	h.waitCalls(warmUpsAtATime)
+	time.Sleep(50 * time.Millisecond) // time for a fifth call, if there were one
+	if asked := h.hist.askedFor(); len(asked) != warmUpsAtATime || slices.Contains(asked, fmt.Sprintf("S%d 1min 2", warmUpsAtATime)) {
+		t.Fatalf("warm-ups asked %q, want only the %d symbols that still have rules", asked, warmUpsAtATime)
 	}
 }
 

@@ -59,6 +59,10 @@ type symbolState struct {
 	Time   int64                  `json:"time"`             // unix nanoseconds; 0 before the first tick
 	Minute int64                  `json:"minute,omitempty"` // unix nanoseconds
 	Open   map[string]savedCandle `json:"open,omitempty"`   // the candle being built, by interval
+	// Warmed is how many candles the last landed warm-up asked for, by
+	// interval: a series it filled short (the API had no more) is still full
+	// after a restart, so its indicators keep giving values.
+	Warmed map[string]int `json:"warmed,omitempty"`
 	// NoPrice marks an EVAL: symbol dropped once: Time and Minute only keep
 	// its ticks in order, there is no price.
 	NoPrice bool `json:"no_price,omitempty"`
@@ -100,6 +104,11 @@ func (e streamEnv) Indicator(spec condition.IndicatorSpec) (float64, bool) {
 	}
 	in := sr.inds[instanceKey(spec)]
 	if in == nil {
+		return 0, false
+	}
+	// A live indicator waits for its full history. An EVAL: one is read as
+	// soon as it is ready: its series has every tick since the first.
+	if !e.s.eval && !sr.full(in) {
 		return 0, false
 	}
 	return in.ind.Value(spec.Output)

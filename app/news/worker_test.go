@@ -315,3 +315,63 @@ func TestForgetsReleasesTheQueryCanNoLongerReturn(t *testing.T) {
 	}
 	h.wantAlerts(r.ID + ":MSFT:news:DIV")
 }
+
+// blockingSource holds each call until its context ends, as a call waiting
+// for a credit does.
+type blockingSource struct {
+	waiting chan struct{} // gets a value when a call starts waiting
+	release chan struct{} // closed when the test ends
+}
+
+func (b *blockingSource) PressReleases(ctx context.Context, _ string, _ time.Time, _, _ int) ([]market.Release, error) {
+	b.waiting <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.release:
+		return nil, context.Canceled
+	}
+}
+
+// A rule deleted after a pass took its jobs is not paid for.
+func TestRuleDeletedDuringAPassIsNotAsked(t *testing.T) {
+	h := newHarness(t)
+	r := h.create("MSFT")
+	jobs := h.worker.dueJobs(h.now)
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range jobs {
+		h.worker.poll(context.Background(), j)
+	}
+	if c := h.src.callsFor("MSFT"); len(c) != 0 {
+		t.Errorf("calls = %v, want none: no rule reads MSFT any more", c)
+	}
+}
+
+// A poll waiting for a credit stops when the last rule on its symbol goes,
+// and leaves no problem behind.
+func TestPollStopsWhenItsLastRuleGoes(t *testing.T) {
+	h := newHarness(t)
+	src := &blockingSource{waiting: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(src.release) })
+	h.worker.src = src
+	r := h.create("MSFT")
+	passed := make(chan struct{})
+	go func() {
+		h.worker.pass(context.Background())
+		close(passed)
+	}()
+	<-src.waiting
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-passed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the poll of MSFT goes on after its last rule went")
+	}
+	if ps := h.worker.Problems(r); len(ps) != 0 {
+		t.Fatalf("problems %+v, want none: MSFT was dropped, not broken", ps)
+	}
+}

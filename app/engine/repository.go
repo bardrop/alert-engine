@@ -317,6 +317,12 @@ func (r *repository) commit(ctx context.Context, b *batch) (err error) {
 				}
 				st.Open[interval] = savedCandle{Start: sr.open.start, Close: sr.open.close, Last: sr.open.last}
 			}
+			if sr.warmed > 0 {
+				if st.Warmed == nil {
+					st.Warmed = map[string]int{}
+				}
+				st.Warmed[interval] = sr.warmed
+			}
 			if err := w.save(ctx, s.name, sr); err != nil {
 				return err
 			}

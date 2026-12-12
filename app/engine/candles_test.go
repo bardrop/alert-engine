@@ -25,6 +25,8 @@ type fakeHistory struct {
 	err     error                    // when set, every call fails with it
 	gate    chan struct{}            // when set, calls wait until it is closed
 	gates   map[string]chan struct{} // calls for "symbol interval n" wait until it is closed
+	waiting int                      // calls that waited at a gate, as for a credit
+	stopped int                      // calls whose context ended first: they spent nothing
 }
 
 func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
@@ -35,14 +37,20 @@ func (f *fakeHistory) TimeSeries(ctx context.Context, symbol, interval string, n
 		if g == nil {
 			continue
 		}
+		f.mu.Lock()
+		f.waiting++
+		f.mu.Unlock()
 		select {
 		case <-g:
 		case <-ctx.Done():
-			return nil, ctx.Err()
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil { // the limiter checks the context before it spends
+		f.stopped++
+		return nil, err
+	}
 	f.calls++
 	f.asked = append(f.asked, fmt.Sprint(symbol, " ", interval, " ", n))
 	if f.err != nil {
@@ -75,6 +83,25 @@ func (f *fakeHistory) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+// waitHist returns once ok holds for the calls waiting at a gate and the
+// calls stopped by their context.
+func (h *harness) waitHist(want string, ok func(waiting, stopped int) bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.hist.mu.Lock()
+		done := ok(h.hist.waiting, h.hist.stopped)
+		h.hist.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatal(want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // waitCandles returns once candles of symbol are saved.

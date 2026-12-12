@@ -352,3 +352,84 @@ func TestDueLeavesRoomForTheCache(t *testing.T) {
 			due.In(ny), sent.In(ny), mondayClose)
 	}
 }
+
+// blockingSource holds each time series call until its context ends, as a
+// call waiting for a credit does.
+type blockingSource struct {
+	Source
+	waiting chan struct{} // gets a value when a call starts waiting
+	release chan struct{} // closed when the test ends
+}
+
+func (b *blockingSource) TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error) {
+	b.waiting <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.release:
+		return nil, context.Canceled
+	}
+}
+
+// A rule deleted after a pass began is not paid for: the pass checks its
+// symbol against the rules right before it fetches.
+func TestWorkerSkipsASymbolWhoseRulesWentDuringAPass(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	r := h.create("d", priceAbove0)
+	taken := h.worker.bySymbol()
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.worker.check(context.Background(), "AAPL", h.worker.entry("AAPL"), taken["AAPL"])
+	h.src.mu.Lock()
+	defer h.src.mu.Unlock()
+	if len(h.src.calls) != 0 {
+		t.Fatalf("calls %v, want none: no rule reads AAPL any more", h.src.calls)
+	}
+}
+
+// A fetch waiting for a credit stops when the last rule on its symbol goes,
+// and leaves no problem behind.
+func TestWorkerStopsAFetchWhenItsLastRuleGoes(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	src := &blockingSource{Source: loadFixture(t), waiting: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(src.release) })
+	h.worker.svc = NewService(src)
+	r := h.create("d", priceAbove0)
+	passed := make(chan struct{})
+	go func() {
+		h.worker.pass(context.Background())
+		close(passed)
+	}()
+	<-src.waiting
+	if err := h.rules.Delete(context.Background(), "u1", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-passed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the fetch for AAPL goes on after its last rule went")
+	}
+	if ps := h.worker.Problems(r); len(ps) != 0 {
+		t.Fatalf("problems %+v, want none: AAPL was dropped, not broken", ps)
+	}
+}
+
+// An indicator only a deleted rule read is not paid for; the symbol's other
+// rules are still checked.
+func TestWorkerDoesNotFetchWhatOnlyADeletedRuleRead(t *testing.T) {
+	h := newWorkerHarness(t, filepath.Join(t.TempDir(), "w.db"))
+	gone := h.create("a", fmt.Sprintf(rsiAbove, 0))
+	h.create("b", priceAbove0)
+	taken := h.worker.bySymbol()
+	if err := h.rules.Delete(context.Background(), "u1", gone.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.worker.check(context.Background(), "AAPL", h.worker.entry("AAPL"), taken["AAPL"])
+	want := map[string]int{"time_series": 1, "earnings": 1}
+	h.src.mu.Lock()
+	defer h.src.mu.Unlock()
+	if !maps.Equal(h.src.calls, want) {
+		t.Fatalf("API calls = %v, want %v: only the deleted rule read rsi", h.src.calls, want)
+	}
+}

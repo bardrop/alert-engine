@@ -123,7 +123,7 @@ The registries are not speculative: today they hold 4 operands, 6 operators, 6 i
     - BBands = SMA ± sd × population std dev.
     - ROC = (close / close n candles ago − 1) × 100.
   - **Defaults** are the API's: rsi 14, macd 12/26/9, bbands 20/2/SMA.
-  - **Readiness.** An indicator gives no value until it has enough candles (SMA after n, RSI after n+1). Until then the comparison is false.
+  - **Readiness.** An indicator gives no value until it has enough candles (SMA after n, RSI after n+1). Until then the comparison is false. On a live symbol it also waits for its full need (`indicator.Need`): that many closed candles, or a landed warm-up that asked for that many (the API may have fewer). Without that wait, a rule that adds RSI 14 to a series holding 33 candles would read a seed 0.2–0.65% off until its warm-up lands. The size of the last warm-up is saved per series (`symbol_state.warmed`), so a series the API filled short stays ready after a restart, and a true rule does not fire again. `EVAL:` indicators are read as soon as they are ready, like the graders' reference.
   - **History.** A live (symbol, interval) keeps what its indicators need to be ready (`indicator.Need`): the window for SMA, BBands and ROC; for EMA, RSI and MACD, enough candles after the seed that its weight is under 1e-4 (EMA 9: 56, RSI 14: 145, MACD 12/26/9: 206). At most 1,599: MACD with slow and signal 800 needs that many before its first value. So every indicator is ready again right after a restart, and a true rule does not fire a second time when its indicator comes back. A test checks every indicator against its need. A new rule that needs more grows the series and warms it up again; when the last rule that needs it goes, it shrinks, and with no indicator left it goes. When the window slides past its bound, the indicators are rebuilt on it, so a running EMA reads the same as one rebuilt after a restart.
   - **Why this matters most for `EVAL:` symbols.** They have no warm-up, so the seeding rule decides the value. After a warm-up the seed's weight is under 1e-4, so on real symbols the seeding barely moves the value.
   - Non-`EVAL:` symbols warm up from `/time_series` (1 credit, the closed candles the series needs; again only when a new rule needs more). Candles built from ticks that are newer than the API's last one are kept.
@@ -168,6 +168,7 @@ Restored state means an always-true rule stays `last = true` and does not fire a
   - History lengths are rounded up to 31, 101 or 1,001 rows, and each caller still gets exactly the rows it asked for. The daily worker fetches 31, so a backtest of up to 30 days reuses its reply.
   - Warm-ups have no cache: each (symbol, interval) warms once per process (again only for more candles), so a cached warm-up (up to ~200 KB) is never read again.
   - The cache holds at most 64 MB. Past that, expired replies go first, then the oldest.
+- **No credit on dead work.** A fetch is made only for data a rule still reads. The daily and news workers count the rules on each symbol (`rule.Readers`); each live series has one context for its warm-ups. When a symbol loses its last rule (for a warm-up: when its series goes), a fetch not yet made is skipped, and one waiting for a slot or a credit stops and spends nothing. The daily worker also leaves out rules deleted since its pass began, so it fetches no indicator only they read. A fetch already paid still lands and is ignored. A series that only shrinks keeps its warm-up.
 - **Backtest** (`GET .../backtest?days=N`):
   - Fetch the daily `time_series` (closed candles only: today's open candle is dropped). Fetch each daily indicator from its API endpoint with the same params, and each `field` endpoint once.
   - Evaluate day by day in date order. The day before the window only sets the starting state and emits nothing.
@@ -211,7 +212,7 @@ rules        rule_id PK, user_id, name, symbols (json), condition (json), kind, 
 alerts       alert_id PK, user_id, rule_id, symbol, triggered_at, detected_at, values (json)
              index (user_id, detected_at)
 rule_state   (rule_id, symbol) PK, state (json: last, fire_seq, prev values per comparison)
-symbol_state symbol PK, state (json: last tick, open candles, indicator state)
+symbol_state symbol PK, state (json: last tick, open candles, last warm-up size per interval)
 candle_blocks (symbol, interval, block) PK, WITHOUT ROWID; candles (blob: 64 closed candles, 24 bytes each)
 ```
 

@@ -81,6 +81,7 @@ These follow the organizers' answers in Slack.
   - It asks for as many candles as its indicators need to be ready (see "Memory" below): 56 for EMA 9, 206 for MACD 12/26/9, at most 1,599 (MACD at the largest periods).
   - A failed fetch is tried again after 30 s, with the wait doubling up to 10 min, 8 tries at most. A refused one (such as an unknown symbol) is not tried again.
   - If the API's candles cover the bucket of the open candle saved before a restart, that candle is stale and is dropped.
+  - A live indicator gives no value until its series holds all it needs: from its warm-up, or from that many live candles. So a rule that adds RSI to a series that holds only 33 candles for BBands waits for its own warm-up instead of reading a young seed. If the API has fewer candles than asked, those are all there is, and they count.
   - A warm-up never fires. It only sets the values the next tick compares against, so a cross needs a real crossing after it.
   - `EVAL:` symbols get no warm-up: until an indicator has enough candles, every comparison with it is false.
 - **Restart.** Each commit saves what changed: the closed candles (as many per symbol and interval as its indicators need), the open candles, and each symbol's last price and newest minute. So indicators are ready again at once. When the window slides, the running indicators are rebuilt on it, so they read the same as after a restart.
@@ -93,6 +94,7 @@ No answer is paid for twice. All budgets but the warm-ups share one cache:
 - A reply is reused for 10 minutes, whichever budget fetched it. A backtest reuses what the daily worker fetched.
 - A request still in flight is shared. If 50 users backtest the same rule at once, they pay once. A caller that leaves does not fail the others.
 - A request spends its credit only while someone waits for it. If all callers leave before that, it stops, so asking and leaving at once cannot drain a budget. Once the credit is spent, the reply is cached even if all have left.
+- No credit goes on data no rule needs. A warm-up, daily check or news poll whose symbol lost its last rule is skipped, and one already waiting for a credit stops at once. So after a mass delete the live users' fetches are not stuck behind dead work.
 - History lengths are rounded up to 31, 101 or 1,001 rows, so nearby lengths share one reply. The daily worker fetches 31, so a backtest of up to 30 days costs nothing while its data is fresh.
 - Warm-ups skip the cache: each one is read once, and at up to ~200 KB each they would only push out replies that get reused.
 - The cache holds at most 64 MB. Past that, expired replies go first, then the oldest.

@@ -60,6 +60,7 @@ type Worker struct {
 	symbols map[string]*symbolData
 
 	problems rule.ProblemSet // what keeps daily rules from working, for GET /rules
+	readers  rule.Readers    // which symbols the rules read: a fetch for one no rule reads stops
 }
 
 // symbolData is what the worker holds for one symbol.
@@ -95,6 +96,9 @@ func (w *Worker) Load(ctx context.Context, rules []rule.Rule) error {
 		if r.Kind != condition.Daily {
 			continue
 		}
+		if _, ok := w.rules[r.ID]; !ok {
+			w.readers.Add(r)
+		}
 		w.rules[r.ID] = r
 		for _, symbol := range r.Symbols {
 			raw, ok := stored[rule.Pair{RuleID: r.ID, Symbol: symbol}]
@@ -117,6 +121,9 @@ func (w *Worker) RuleAdded(r rule.Rule) {
 		return
 	}
 	w.mu.Lock()
+	if _, ok := w.rules[r.ID]; !ok {
+		w.readers.Add(r)
+	}
 	w.rules[r.ID] = r
 	w.mu.Unlock()
 	select {
@@ -125,11 +132,25 @@ func (w *Worker) RuleAdded(r rule.Rule) {
 	}
 }
 
-// RuleRemoved stops evaluating a rule.
+// RuleRemoved stops evaluating a rule. A fetch for a symbol no rule reads
+// any more stops before it spends.
 func (w *Worker) RuleRemoved(r rule.Rule) {
 	w.mu.Lock()
-	delete(w.rules, r.ID)
-	w.mu.Unlock()
+	defer w.mu.Unlock()
+	if old, ok := w.rules[r.ID]; ok {
+		delete(w.rules, r.ID)
+		w.readers.Remove(old)
+	}
+}
+
+// current keeps the rules not removed since the pass began.
+func (w *Worker) current(rules []rule.Rule) []rule.Rule {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(rules), func(r rule.Rule) bool {
+		_, ok := w.rules[r.ID]
+		return !ok
+	})
 }
 
 // Run checks the symbols every passEvery and whenever a rule is added, until
@@ -192,13 +213,26 @@ func (w *Worker) entry(symbol string) *symbolData {
 
 // check brings the rules of one symbol up to date with its closed candles.
 func (w *Worker) check(ctx context.Context, symbol string, e *symbolData, rules []rule.Rule) {
+	// The pass took its rules when it began: the ones deleted since are
+	// neither fetched nor checked.
+	fetchCtx, done, ok := w.readers.Fetch(ctx, symbol)
+	if !ok {
+		return
+	}
+	defer done()
+	if rules = w.current(rules); len(rules) == 0 {
+		return
+	}
 	now := w.now()
 	specs, fields := needs(rules)
 	if e.stale(now, specs, fields) {
 		if now.Before(e.wait) {
 			return
 		}
-		d, err := w.svc.load(ctx, symbol, catchUp+1, specs, fields)
+		d, err := w.svc.load(fetchCtx, symbol, catchUp+1, specs, fields)
+		if err != nil && fetchCtx.Err() != nil && ctx.Err() == nil {
+			return // its last rule went during the fetch
+		}
 		if err != nil {
 			wait := retryAfter(err)
 			e.wait = now.Add(wait)

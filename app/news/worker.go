@@ -59,6 +59,7 @@ type Worker struct {
 	due   map[string]time.Time               // next poll of each symbol
 
 	problems rule.ProblemSet // what keeps news rules from working, for GET /rules
+	readers  rule.Readers    // which symbols the rules read: a poll of one no rule reads stops
 }
 
 // pairState is the stored state of a rule on a symbol: the releases it has
@@ -91,6 +92,9 @@ func (w *Worker) Load(ctx context.Context, rules []rule.Rule) error {
 		if r.Kind != condition.News {
 			continue
 		}
+		if _, ok := w.rules[r.ID]; !ok {
+			w.readers.Add(r)
+		}
 		w.rules[r.ID] = r
 		for _, symbol := range r.Symbols {
 			pair := rule.Pair{RuleID: r.ID, Symbol: symbol}
@@ -115,14 +119,21 @@ func (w *Worker) RuleAdded(r rule.Rule) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if _, ok := w.rules[r.ID]; !ok {
+		w.readers.Add(r)
+	}
 	w.rules[r.ID] = r
 }
 
-// RuleRemoved stops a rule and drops its state.
+// RuleRemoved stops a rule and drops its state. A poll of a symbol no rule
+// reads any more stops before it spends.
 func (w *Worker) RuleRemoved(r rule.Rule) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.rules, r.ID)
+	if old, ok := w.rules[r.ID]; ok {
+		delete(w.rules, r.ID)
+		w.readers.Remove(old)
+	}
 	for _, symbol := range r.Symbols {
 		delete(w.seen, rule.Pair{RuleID: r.ID, Symbol: symbol})
 	}
@@ -196,13 +207,23 @@ func (w *Worker) dueJobs(now time.Time) []job {
 // poll asks for the symbol's releases since the oldest of its rules was made
 // (a day back at most) and fires each rule for the releases it has not seen.
 func (w *Worker) poll(ctx context.Context, j job) {
+	// The pass took its jobs when it began: a symbol whose rules all went
+	// since is not asked.
+	fetchCtx, done, ok := w.readers.Fetch(ctx, j.symbol)
+	if !ok {
+		return
+	}
+	defer done()
 	start := w.now()
 	oldest := j.rules[0].CreatedAt
 	for _, r := range j.rules[1:] {
 		oldest = minTime(oldest, r.CreatedAt)
 	}
 	since := maxTime(oldest, start.Add(-lookback))
-	releases, capped, err := w.fetch(ctx, j.symbol, since)
+	releases, capped, err := w.fetch(fetchCtx, j.symbol, since)
+	if err != nil && fetchCtx.Err() != nil && ctx.Err() == nil {
+		return // its last rule went during the poll: nothing to record
+	}
 	now := w.now()
 	w.mu.Lock()
 	w.due[j.symbol] = now.Add(wait(err))

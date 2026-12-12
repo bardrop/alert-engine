@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS rule_state (
     PRIMARY KEY (rule_id, symbol)
 );
 
--- Per symbol stream state: last tick and open candles.
+-- Per symbol stream state: last tick, open candles and last warm-up sizes.
 CREATE TABLE IF NOT EXISTS symbol_state (
     symbol TEXT PRIMARY KEY,
     state  TEXT NOT NULL           -- JSON
