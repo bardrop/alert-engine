@@ -269,6 +269,50 @@ func TestFundamentals(t *testing.T) {
 	api.wantRequest(t, 0, "/earnings", url.Values{"symbol": {"AAPL"}, "apikey": {testKey}})
 }
 
+func TestPrice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sleepUntil(fetchedAt)
+		api := &fakeAPI{replies: []reply{{http.StatusOK, []byte(`{"price":"338.45001"}`)}}}
+		c := newTestClient(t, 10, api)
+
+		price, asOf, err := c.Price(t.Context(), "AAPL")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if price != 338.45001 || !asOf.Equal(at(fetchedAt)) {
+			t.Errorf("Price = %v as of %v, want 338.45001 as of %s", price, asOf, fetchedAt)
+		}
+		api.wantRequest(t, 0, "/price", url.Values{"symbol": {"AAPL"}, "apikey": {testKey}})
+	})
+}
+
+func TestPriceErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		code int // of the *APIError; 0 means any other error
+	}{
+		{"unknown symbol", `{"code":404,"message":"**symbol** or **figi** parameter is missing or invalid.","status":"error"}`, 404},
+		{"not a number", `{"price":"n/a"}`, 0},
+		{"no price", `{}`, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestClient(t, 10, &fakeAPI{replies: []reply{{http.StatusOK, []byte(tt.body)}}})
+			_, _, err := c.Price(t.Context(), "NOPE")
+			apiErr, isAPI := errors.AsType[*APIError](err)
+			switch {
+			case err == nil:
+				t.Fatal("Price succeeded, want an error")
+			case tt.code != 0 && (!isAPI || apiErr.Code != tt.code):
+				t.Errorf("err = %v, want an APIError with code %d", err, tt.code)
+			case tt.code == 0 && isAPI:
+				t.Errorf("err = %v, want a decoding error", err)
+			}
+		})
+	}
+}
+
 func TestFundamentalsRejectsBadEndpoint(t *testing.T) {
 	api := &fakeAPI{replies: []reply{fixture(t, "earnings_aapl.json")}}
 	c := newTestClient(t, 10, api)

@@ -17,10 +17,20 @@ import (
 	"github.com/bardrop/alert-engine/app/daily"
 	"github.com/bardrop/alert-engine/app/engine"
 	"github.com/bardrop/alert-engine/app/market"
+	"github.com/bardrop/alert-engine/app/quote"
 	"github.com/bardrop/alert-engine/app/rule"
 	"github.com/bardrop/alert-engine/app/ui"
 	"github.com/bardrop/alert-engine/internal/db"
 	"github.com/bardrop/alert-engine/internal/web"
+)
+
+// Credit budgets per minute. The plan allows 610 for the whole key. Each user
+// of the API gets its own limiter, so none can starve another; 10 stay free.
+const (
+	warmUpCredits   = 140 // indicator history for new live rules
+	dailyCredits    = 140 // the daily worker
+	backtestCredits = 140 // backtests
+	quoteCredits    = 40  // latest prices on the page
 )
 
 func serveCmd() *cobra.Command {
@@ -51,11 +61,10 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// The plan allows 610 credits a minute. Stream warm-ups, the daily worker
-	// and backtests get 200 each, so none can starve another; 10 stay free.
-	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
-	backtests := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
-	dailyData := market.NewClient("", cfg.APIKey, market.NewLimiter(200), log)
+	warmUps := market.NewClient("", cfg.APIKey, market.NewLimiter(warmUpCredits), log)
+	backtests := market.NewClient("", cfg.APIKey, market.NewLimiter(backtestCredits), log)
+	dailyData := market.NewClient("", cfg.APIKey, market.NewLimiter(dailyCredits), log)
+	prices := market.NewClient("", cfg.APIKey, market.NewLimiter(quoteCredits), log)
 
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callback closes over eng, which is set right after.
@@ -81,6 +90,7 @@ func serve(ctx context.Context, cfg config) error {
 	rule.NewController(rules).Register(&router.RouterGroup)
 	daily.NewController(rules, daily.NewService(backtests)).Register(&router.RouterGroup)
 	alert.NewController(alert.NewRepository(conn)).Register(&router.RouterGroup)
+	quote.NewController(quote.NewService(eng, prices)).Register(&router.RouterGroup)
 	engine.NewController(eng).Register(router.Group("/eval", web.BearerAuth(cfg.EvalToken)))
 	ui.NewController().Register(&router.RouterGroup)
 	srv := &http.Server{

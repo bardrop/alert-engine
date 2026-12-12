@@ -42,7 +42,7 @@ const (
 	// symbolFetches bounds parallel symbol loads, to spread credit use.
 	symbolFetches = 4
 	// maxBacktestCredits caps one backtest's API calls, so one request
-	// cannot drain the backtests' budget (200 a minute).
+	// cannot drain the backtests' budget for a minute.
 	maxBacktestCredits = 100
 )
 

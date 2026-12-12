@@ -141,6 +141,27 @@ func (c *Client) Fundamentals(ctx context.Context, endpoint, symbol string) (any
 	return v, nil
 }
 
+// Price returns the latest price of symbol and when it was asked for: GET /price.
+// A cached answer keeps its original time.
+func (c *Client) Price(ctx context.Context, symbol string) (float64, time.Time, error) {
+	const path = "/price"
+	body, sent, err := c.get(ctx, path, url.Values{"symbol": {symbol}})
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	var resp struct {
+		Price any `json:"price"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return 0, time.Time{}, wrap(path, symbol, fmt.Errorf("decode response: %w", err))
+	}
+	price, ok := number(resp.Price)
+	if !ok {
+		return 0, time.Time{}, wrap(path, symbol, fmt.Errorf("bad price %v", resp.Price))
+	}
+	return price, sent, nil
+}
+
 // row is one row of a time series or indicator response.
 type row struct {
 	datetime string         // as the API sent it

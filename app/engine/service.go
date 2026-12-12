@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bardrop/alert-engine/app/alert"
@@ -41,6 +42,10 @@ type Engine struct {
 	warmCancel context.CancelFunc
 	warmSlots  chan struct{} // bounds concurrent warm-up fetches
 
+	// The last committed price of each symbol, for readers outside the loop.
+	pricesMu sync.RWMutex
+	prices   map[string]quote
+
 	// Owned by the loop goroutine (and by Load, before Run starts).
 	symbols map[string]*symbol
 	slots   map[string][]*slot // by rule ID
@@ -61,6 +66,7 @@ func New(db *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
 		warmCtx:    warmCtx,
 		warmCancel: warmCancel,
 		warmSlots:  make(chan struct{}, warmUpsAtATime),
+		prices:     map[string]quote{},
 		symbols:    map[string]*symbol{},
 		slots:      map[string][]*slot{},
 		warming:    map[string]bool{},
@@ -77,6 +83,7 @@ func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
 	for name, st := range saved {
 		s := e.symbol(name)
 		s.price, s.time, s.ticked = st.Price, time.Unix(0, st.Time).UTC(), true
+		e.prices[name] = quote{price: s.price, at: s.time}
 		for interval, c := range st.Open {
 			s.ensureSeries(interval).open = &candle{start: time.Unix(0, c.Start).UTC(), close: c.Close}
 		}
@@ -132,6 +139,21 @@ func (e *Engine) Run(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// quote is a symbol's price and the time of its tick.
+type quote struct {
+	price float64
+	at    time.Time
+}
+
+// LastPrice returns the last committed tick of symbol. It is safe to call
+// from any goroutine.
+func (e *Engine) LastPrice(symbol string) (price float64, at time.Time, ok bool) {
+	e.pricesMu.RLock()
+	defer e.pricesMu.RUnlock()
+	q, ok := e.prices[symbol]
+	return q.price, q.at, ok
 }
 
 // Live feeds a tick from the market stream. It blocks while the queue is full.
@@ -414,12 +436,17 @@ func (e *Engine) flush(ctx context.Context, b *batch) error {
 	for _, sl := range b.slots {
 		sl.dirty = false
 	}
+	e.pricesMu.Lock()
 	for _, s := range b.symbols {
 		s.dirty = false
 		for _, sr := range s.series {
 			sr.committed()
 		}
+		if s.ticked {
+			e.prices[s.name] = quote{price: s.price, at: s.time}
+		}
 	}
+	e.pricesMu.Unlock()
 	if len(b.alerts) > 0 {
 		e.log.Info("alerts", "count", len(b.alerts))
 	}

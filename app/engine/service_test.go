@@ -256,6 +256,22 @@ func TestCrossStateSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestLastPriceIsTheCommittedTickAndSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	h.rule("u1", gtZero)
+	if _, _, ok := h.eng.LastPrice("EVAL:A"); ok {
+		t.Fatal("LastPrice is set before any tick")
+	}
+	h.mustEval(tick("EVAL:A", 1, 0), tick("EVAL:A", 2.5, time.Second))
+	if p, at, ok := h.eng.LastPrice("EVAL:A"); !ok || p != 2.5 || !at.Equal(t0.Add(time.Second)) {
+		t.Fatalf("LastPrice = %v at %v (%v), want 2.5 at %v", p, at, ok, t0.Add(time.Second))
+	}
+	h.restart()
+	if p, at, ok := h.eng.LastPrice("EVAL:A"); !ok || p != 2.5 || !at.Equal(t0.Add(time.Second)) {
+		t.Fatalf("after restart LastPrice = %v at %v (%v), want the saved 2.5", p, at, ok)
+	}
+}
+
 func TestLiveSymbolsSubscribeAndFire(t *testing.T) {
 	h := newHarness(t)
 	h.rule("u1", `{"name":"btc","symbols":["BTC/USD","EVAL:A"],"condition":{"left":{"price":{}},"op":"gt","right":{"value":0}}}`)
