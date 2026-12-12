@@ -11,6 +11,7 @@ import (
 
 	"github.com/bardrop/alert-engine/app/alert"
 	"github.com/bardrop/alert-engine/app/condition"
+	"github.com/bardrop/alert-engine/app/market"
 	"github.com/bardrop/alert-engine/app/rule"
 	"github.com/bardrop/alert-engine/internal/web"
 )
@@ -20,30 +21,46 @@ const (
 	maxBatch  = 1000 // events applied per commit
 )
 
+// History gives closed candles to warm up live symbols' indicators:
+// *market.Client in the app, a fake in tests.
+type History interface {
+	TimeSeries(ctx context.Context, symbol, interval string, n int) ([]market.Candle, error)
+}
+
 // Engine evaluates stream rules. Create it with New, call Load, then Run.
 type Engine struct {
 	repo   *repository
 	feed   Feed
+	hist   History
 	log    *slog.Logger
 	events chan event
 	done   chan struct{} // closed when Run returns
 
+	warmCtx    context.Context // cancelled when Run returns: stops warm-up fetches
+	warmCancel context.CancelFunc
+
 	// Owned by the loop goroutine (and by Load, before Run starts).
 	symbols map[string]*symbol
 	slots   map[string][]*slot // by rule ID
+	warming map[string]bool    // "symbol interval" pairs with a warm-up requested
 }
 
-// New returns an Engine that stores into db and subscribes feed to the live
-// symbols of its rules.
-func New(db *sql.DB, feed Feed, log *slog.Logger) *Engine {
+// New returns an Engine that stores into db, subscribes feed to the live
+// symbols of its rules and warms their indicators up from hist.
+func New(db *sql.DB, feed Feed, hist History, log *slog.Logger) *Engine {
+	warmCtx, warmCancel := context.WithCancel(context.Background())
 	return &Engine{
-		repo:    &repository{db: db, alerts: alert.NewRepository(db)},
-		feed:    feed,
-		log:     log,
-		events:  make(chan event, queueSize),
-		done:    make(chan struct{}),
-		symbols: map[string]*symbol{},
-		slots:   map[string][]*slot{},
+		repo:       &repository{db: db, alerts: alert.NewRepository(db)},
+		feed:       feed,
+		hist:       hist,
+		log:        log,
+		events:     make(chan event, queueSize),
+		done:       make(chan struct{}),
+		warmCtx:    warmCtx,
+		warmCancel: warmCancel,
+		symbols:    map[string]*symbol{},
+		slots:      map[string][]*slot{},
+		warming:    map[string]bool{},
 	}
 }
 
@@ -55,7 +72,22 @@ func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
 		return err
 	}
 	for name, st := range saved {
-		e.symbols[name] = &symbol{name: name, price: st.Price, time: time.Unix(0, st.Time).UTC(), ticked: true}
+		s := e.symbol(name)
+		s.price, s.time, s.ticked = st.Price, time.Unix(0, st.Time).UTC(), true
+		for interval, c := range st.Open {
+			s.ensureSeries(interval).open = &candle{start: time.Unix(0, c.Start).UTC(), close: c.Close}
+		}
+	}
+	if err := e.repo.loadCandles(ctx, func(name, interval string, c candle) {
+		sr := e.symbol(name).ensureSeries(interval)
+		sr.closed = append(sr.closed, c)
+	}); err != nil {
+		return err
+	}
+	for _, s := range e.symbols {
+		for _, sr := range s.series {
+			sr.closed = sr.closed[max(0, len(sr.closed)-maxCandles):]
+		}
 	}
 	states, err := e.repo.loadRuleStates(ctx)
 	if err != nil {
@@ -74,6 +106,7 @@ func (e *Engine) Load(ctx context.Context, rules []rule.Rule) error {
 // the last commit (fail-stop) rather than run on unsaved state.
 func (e *Engine) Run(ctx context.Context) error {
 	defer close(e.done)
+	defer e.warmCancel()
 	b := &batch{}
 	for {
 		select {
@@ -160,6 +193,10 @@ type (
 		ticks []Tick
 		reply chan error // buffered: the loop never waits on a caller
 	}
+	warmUp struct {
+		symbol, interval string
+		candles          []candle
+	}
 )
 
 func (t liveTick) apply(e *Engine, b *batch) {
@@ -181,6 +218,16 @@ func (r ruleRemoved) apply(e *Engine, _ *batch) {
 		sl.sym.slots = slices.DeleteFunc(sl.sym.slots, func(x *slot) bool { return x == sl })
 	}
 	delete(e.slots, r.ID)
+}
+
+func (w warmUp) apply(e *Engine, b *batch) {
+	s := e.symbol(w.symbol)
+	if err := s.ensureSeries(w.interval).warm(w.candles); err != nil {
+		e.log.Error("warm-up", "symbol", w.symbol, "interval", w.interval, "err", err)
+		return
+	}
+	b.touchSymbol(s)
+	e.log.Info("warmed up", "symbol", w.symbol, "interval", w.interval, "candles", len(w.candles))
 }
 
 func (req *evalTicks) apply(e *Engine, b *batch) {
@@ -222,6 +269,9 @@ func (e *Engine) checkEval(ticks []Tick) error {
 func (e *Engine) tick(t Tick, b *batch) {
 	s := e.symbol(t.Symbol)
 	s.price, s.time, s.ticked = t.Price, t.Time, true
+	for _, sr := range s.series {
+		sr.add(t.Time, t.Price) // a candle that closes feeds the indicators before rules run
+	}
 	b.touchSymbol(s)
 	if len(s.slots) == 0 {
 		return
@@ -258,7 +308,16 @@ func (e *Engine) addRule(r *rule.Rule, saved map[stateKey]condition.State) {
 		sl := &slot{rule: r, sym: s, st: saved[stateKey{r.ID, name}]}
 		s.slots = append(s.slots, sl)
 		e.slots[r.ID] = append(e.slots[r.ID], sl)
-		if !strings.HasPrefix(name, EvalPrefix) {
+		isLive := !strings.HasPrefix(name, EvalPrefix)
+		for _, spec := range r.Parsed.Indicators {
+			if err := s.ensureSeries(spec.Interval).ensure(spec); err != nil {
+				e.log.Error("indicator", "rule", r.ID, "symbol", name, "err", err)
+			}
+			if isLive {
+				e.requestWarmUp(name, spec.Interval)
+			}
+		}
+		if isLive {
 			live = append(live, name)
 		}
 	}
@@ -267,13 +326,46 @@ func (e *Engine) addRule(r *rule.Rule, saved map[stateKey]condition.State) {
 	}
 }
 
+// symbol returns the state of a symbol, creating it. EVAL: symbols build
+// candles for every interval from their first tick, so a rule added later
+// reads indicators over all the ticks sent so far.
 func (e *Engine) symbol(name string) *symbol {
 	s := e.symbols[name]
 	if s == nil {
-		s = &symbol{name: name}
+		s = newSymbol(name)
+		if strings.HasPrefix(name, EvalPrefix) {
+			for _, interval := range condition.StreamIntervals() {
+				s.ensureSeries(interval)
+			}
+		}
 		e.symbols[name] = s
 	}
 	return s
+}
+
+// requestWarmUp fetches closed candles for a live (symbol, interval) once per
+// process, off the loop. They arrive as a warmUp event. On failure the
+// indicators get ready from live candles instead.
+func (e *Engine) requestWarmUp(symbol, interval string) {
+	key := symbol + " " + interval
+	if e.warming[key] {
+		return
+	}
+	e.warming[key] = true
+	go func() {
+		got, err := e.hist.TimeSeries(e.warmCtx, symbol, interval, maxCandles)
+		if err != nil {
+			if e.warmCtx.Err() == nil {
+				e.log.Warn("warm-up failed; indicators will warm from live candles", "symbol", symbol, "interval", interval, "err", err)
+			}
+			return
+		}
+		candles := make([]candle, len(got))
+		for i, c := range got {
+			candles[i] = candle{start: c.Start.UTC(), close: c.Close}
+		}
+		_ = e.send(e.warmCtx, warmUp{symbol: symbol, interval: interval, candles: candles})
+	}()
 }
 
 // batch collects what one loop turn changed.
@@ -315,6 +407,9 @@ func (e *Engine) flush(ctx context.Context, b *batch) error {
 	}
 	for _, s := range b.symbols {
 		s.dirty = false
+		for _, sr := range s.series {
+			sr.committed()
+		}
 	}
 	if len(b.alerts) > 0 {
 		e.log.Info("alerts", "count", len(b.alerts))

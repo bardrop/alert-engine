@@ -50,13 +50,17 @@ func serve(ctx context.Context, cfg config) error {
 	}
 	defer func() { _ = conn.Close() }()
 
+	// One credit budget for every REST call; 10 of the plan's 610 per minute
+	// stay free as headroom.
+	client := market.NewClient("", cfg.APIKey, market.NewLimiter(600), log)
+
 	// The stream calls the engine and the engine subscribes the stream, so
 	// the callback closes over eng, which is set right after.
 	var eng *engine.Engine
 	stream := market.NewStream(cfg.APIKey, func(symbol string, price float64, ts time.Time) {
 		eng.Live(engine.Tick{Symbol: symbol, Price: price, Time: ts})
 	}, log)
-	eng = engine.New(conn, stream, log)
+	eng = engine.New(conn, stream, client, log)
 	rules := rule.NewService(rule.NewRepository(conn), eng)
 	all, err := rules.All(ctx)
 	if err != nil {
@@ -65,10 +69,6 @@ func serve(ctx context.Context, cfg config) error {
 	if err := eng.Load(ctx, all); err != nil {
 		return err
 	}
-
-	// One credit budget for every REST call; 10 of the plan's 610 per minute
-	// stay free as headroom.
-	client := market.NewClient("", cfg.APIKey, market.NewLimiter(600), log)
 
 	router := web.NewRouter(log)
 	rule.NewController(rules).Register(&router.RouterGroup)

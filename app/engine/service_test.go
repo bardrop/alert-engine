@@ -42,13 +42,14 @@ type harness struct {
 	conn   *sql.DB
 	eng    *Engine
 	feed   *fakeFeed
+	hist   *fakeHistory
 	rules  *rule.Service
 	alerts *alert.Repository
 	stop   func()
 }
 
 func newHarness(t *testing.T) *harness {
-	h := &harness{t: t, path: filepath.Join(t.TempDir(), "engine.db")}
+	h := &harness{t: t, path: filepath.Join(t.TempDir(), "engine.db"), hist: &fakeHistory{}}
 	h.boot()
 	t.Cleanup(h.shutdown)
 	return h
@@ -62,7 +63,7 @@ func (h *harness) boot() {
 	}
 	h.conn = conn
 	h.feed = &fakeFeed{}
-	h.eng = New(conn, h.feed, slog.New(slog.DiscardHandler))
+	h.eng = New(conn, h.feed, h.hist, slog.New(slog.DiscardHandler))
 	h.rules = rule.NewService(rule.NewRepository(conn), h.eng)
 	h.alerts = alert.NewRepository(conn)
 	all, err := h.rules.All(context.Background())

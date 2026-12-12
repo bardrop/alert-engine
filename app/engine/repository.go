@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/bardrop/alert-engine/app/alert"
 	"github.com/bardrop/alert-engine/app/condition"
@@ -59,6 +60,27 @@ func (r *repository) loadSymbols(ctx context.Context) (map[string]symbolState, e
 	return out, rows.Err()
 }
 
+// loadCandles calls add for every saved closed candle, oldest first per
+// (symbol, interval).
+func (r *repository) loadCandles(ctx context.Context, add func(symbol, interval string, c candle)) error {
+	rows, err := r.db.QueryContext(ctx, `SELECT symbol, interval, start, close FROM candles ORDER BY symbol, interval, start`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var sym, interval string
+		var start int64
+		var c candle
+		if err := rows.Scan(&sym, &interval, &start, &c.close); err != nil {
+			return err
+		}
+		c.start = time.Unix(0, start).UTC()
+		add(sym, interval, c)
+	}
+	return rows.Err()
+}
+
 // commit saves one batch in one transaction: the alerts and the state that
 // produced them.
 func (r *repository) commit(ctx context.Context, b *batch) (err error) {
@@ -99,7 +121,19 @@ func (r *repository) commit(ctx context.Context, b *batch) (err error) {
 	}
 	defer func() { _ = symStmt.Close() }()
 	for _, s := range b.symbols {
-		raw, err := json.Marshal(symbolState{Price: s.price, Time: s.time.UnixNano()})
+		st := symbolState{Price: s.price, Time: s.time.UnixNano()}
+		for interval, sr := range s.series {
+			if sr.open != nil {
+				if st.Open == nil {
+					st.Open = map[string]savedCandle{}
+				}
+				st.Open[interval] = savedCandle{Start: sr.open.start.UnixNano(), Close: sr.open.close}
+			}
+			if err := saveCandles(ctx, tx, s.name, sr); err != nil {
+				return err
+			}
+		}
+		raw, err := json.Marshal(st)
 		if err != nil {
 			return err
 		}
@@ -108,4 +142,30 @@ func (r *repository) commit(ctx context.Context, b *batch) (err error) {
 		}
 	}
 	return tx.Commit()
+}
+
+// saveCandles writes what changed in a series since the last commit.
+func saveCandles(ctx context.Context, tx *sql.Tx, sym string, sr *series) error {
+	write := sr.added
+	if sr.rewrite {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM candles WHERE symbol = ? AND interval = ?`, sym, sr.interval); err != nil {
+			return err
+		}
+		write = sr.closed
+	}
+	for _, c := range write {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO candles (symbol, interval, start, close) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (symbol, interval, start) DO UPDATE SET close = excluded.close`,
+			sym, sr.interval, c.start.UnixNano(), c.close); err != nil {
+			return err
+		}
+	}
+	if sr.trimmed && len(sr.closed) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM candles WHERE symbol = ? AND interval = ? AND start < ?`,
+			sym, sr.interval, sr.closed[0].start.UnixNano()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
