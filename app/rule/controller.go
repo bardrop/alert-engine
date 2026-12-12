@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -32,9 +34,14 @@ type ruleJSON struct {
 	Condition json.RawMessage `json:"condition"`
 	Kind      condition.Kind  `json:"kind"`
 	CreatedAt string          `json:"created_at"`
+	Problems  []Problem       `json:"problems"` // what keeps the rule from working; [] when nothing does
 }
 
-func toJSON(x Rule) ruleJSON {
+func (c *Controller) toJSON(x Rule) ruleJSON {
+	problems := c.svc.Problems(x)
+	if problems == nil {
+		problems = []Problem{}
+	}
 	return ruleJSON{
 		RuleID:    x.ID,
 		Name:      x.Name,
@@ -42,6 +49,7 @@ func toJSON(x Rule) ruleJSON {
 		Condition: x.Condition,
 		Kind:      x.Kind,
 		CreatedAt: web.FormatTime(x.CreatedAt),
+		Problems:  problems,
 	}
 }
 
@@ -60,7 +68,7 @@ func (c *Controller) create(ctx *gin.Context) {
 		writeErr(ctx, err)
 		return
 	}
-	ctx.JSON(http.StatusCreated, toJSON(x))
+	ctx.JSON(http.StatusCreated, c.toJSON(x))
 }
 
 func (c *Controller) list(ctx *gin.Context) {
@@ -71,7 +79,7 @@ func (c *Controller) list(ctx *gin.Context) {
 	}
 	out := make([]ruleJSON, len(rules))
 	for i, x := range rules {
-		out[i] = toJSON(x)
+		out[i] = c.toJSON(x)
 	}
 	ctx.JSON(http.StatusOK, gin.H{"rules": out})
 }
@@ -86,9 +94,13 @@ func (c *Controller) delete(ctx *gin.Context) {
 
 func writeErr(ctx *gin.Context, err error) {
 	var verr *ValidationError
+	var uerr *UnavailableError
 	switch {
 	case errors.As(err, &verr):
 		web.Error(ctx, http.StatusBadRequest, "%s", verr.Reason)
+	case errors.As(err, &uerr):
+		ctx.Header("Retry-After", strconv.Itoa(int(uerr.RetryAfter/time.Second)))
+		web.Error(ctx, http.StatusServiceUnavailable, "%s", uerr.Reason)
 	case errors.Is(err, ErrNotFound):
 		web.Error(ctx, http.StatusNotFound, "rule %q not found for user %q; list the rules with GET /users/%s/rules",
 			ctx.Param("rule_id"), ctx.Param("user_id"), ctx.Param("user_id"))

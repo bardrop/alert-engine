@@ -91,8 +91,8 @@ func TestServeChecksSymbols(t *testing.T) {
 	if code, body := createRule(t, base, `["EVAL:A"]`); code != http.StatusCreated {
 		t.Fatalf("EVAL: rule before the list = %d %s, want 201", code, body)
 	}
-	if code, body := createRule(t, base, `["EUR/USD"]`); code == http.StatusCreated || code < 500 {
-		t.Fatalf("rule before the list = %d %s, want a 5xx: never fail open", code, body)
+	if code, body := createRule(t, base, `["EUR/USD"]`); code != http.StatusServiceUnavailable {
+		t.Fatalf("rule before the list = %d %s, want 503: never fail open", code, body)
 	}
 
 	close(fake.lists)
